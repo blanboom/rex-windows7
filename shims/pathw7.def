@@ -1,0 +1,3 @@
+LIBRARY pathw7.dll
+EXPORTS
+  PathCchRemoveExtension

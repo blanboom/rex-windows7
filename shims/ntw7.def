@@ -1,0 +1,19 @@
+LIBRARY ntw7.dll
+EXPORTS
+  RtlEqualUnicodeString=ntdll.RtlEqualUnicodeString
+  RtlGetFullPathName_U=ntdll.RtlGetFullPathName_U
+  RtlGetVersion=ntdll.RtlGetVersion
+  RtlNtStatusToDosError=ntdll.RtlNtStatusToDosError
+  RtlWaitOnAddress=k32w7.RtlWaitOnAddress
+  RtlWakeAddressAll=k32w7.RtlWakeAddressAll
+  RtlWakeAddressSingle=k32w7.RtlWakeAddressSingle
+  NtReadFile=ntdll.NtReadFile
+  NtDeviceIoControlFile=ntdll.NtDeviceIoControlFile
+  NtWriteFile=ntdll.NtWriteFile
+  NtClose=ntdll.NtClose
+  NtQueryInformationFile=ntdll.NtQueryInformationFile
+  NtAllocateVirtualMemory=ntdll.NtAllocateVirtualMemory
+  NtFreeVirtualMemory=ntdll.NtFreeVirtualMemory
+  NtSetInformationFile=ntdll.NtSetInformationFile
+  NtOpenFile=ntdll.NtOpenFile
+  NtCreateFile=ntdll.NtCreateFile

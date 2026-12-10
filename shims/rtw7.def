@@ -1,0 +1,11 @@
+LIBRARY rtw7.dll
+EXPORTS
+  RoOriginateError
+  RoOriginateErrorW
+  RoRegisterActivationFactories
+  RoRevokeActivationFactories
+  WindowsCreateString
+  WindowsDeleteString
+  WindowsGetStringRawBuffer
+  WindowsStringHasEmbeddedNull
+  WindowsIsStringEmpty

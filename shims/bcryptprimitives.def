@@ -1,0 +1,4 @@
+LIBRARY bcryptprimitives.dll
+EXPORTS
+  ProcessPrng
+  ProcessPrngGuid

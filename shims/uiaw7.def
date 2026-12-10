@@ -1,0 +1,9 @@
+LIBRARY uiaw7
+EXPORTS
+  UiaGetReservedMixedAttributeValue
+  UiaGetReservedNotSupportedValue
+  UiaHostProviderFromHwnd
+  UiaLookupId
+  UiaRaiseAutomationEvent
+  UiaRaiseAutomationPropertyChangedEvent
+  UiaReturnRawElementProvider
