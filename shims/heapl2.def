@@ -1,4 +1,10 @@
 LIBRARY api-ms-win-core-heap-l2-1-0.dll
 EXPORTS
   LocalAlloc=kernel32.LocalAlloc
+  LocalReAlloc=kernel32.LocalReAlloc
   LocalFree=kernel32.LocalFree
+  LocalSize=kernel32.LocalSize
+  LocalLock=kernel32.LocalLock
+  LocalUnlock=kernel32.LocalUnlock
+  LocalHandle=kernel32.LocalHandle
+  LocalFlags=kernel32.LocalFlags
