@@ -6,8 +6,9 @@ files = []
 def add(src, arcname):
     files.append((src, arcname.replace('/', '\\')))
 
-# --- root layout: real patched rex.exe + shims it needs at load time ---
-add(base + '/rex.exe', 'rex.exe')
+# --- root layout: thin proxy as rex.exe + real patched binary as rex-core.exe + shims ---
+add('rexwin7proxy/rexproxy.exe', 'rex.exe')
+add(base + '/rex.exe', 'rex-core.exe')
 for f in ['k32w7.dll','ntw7.dll','u32w7.dll','uiaw7.dll','k32w7xxx.dll','w7bcryptprimitiv.dll']:
     p = base + '/server/' + f
     if not os.path.exists(p):
