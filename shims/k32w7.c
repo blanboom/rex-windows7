@@ -244,6 +244,11 @@ static int str_less0(const char*a,const char*b){while(*a&&*a==*b){a++;b++;}retur
 static DWORD str_len0(const char*a){DWORD n=0;while(a[n])n++;return n;}
 
 
+static BYTE *alloc_near(HMODULE k32, SIZE_T size);
+
+static BYTE *g_thunkpool;
+static DWORD g_thunkused;
+
 static DWORD find_code_cave_and_write(HMODULE k32,void *target){
     PIMAGE_DOS_HEADER dos=(PIMAGE_DOS_HEADER)k32;PIMAGE_NT_HEADERS nt;
     DWORD si;BYTE *best=NULL;DWORD bestlen=0,bestbase=0;
@@ -259,13 +264,27 @@ static DWORD find_code_cave_and_write(HMODULE k32,void *target){
             else cur=0;
         }
     }
-    if(bestlen<12)return 0;
-    {
+    if(bestlen>=12){
         DWORD old;BYTE code[12];DWORD_PTR t=(DWORD_PTR)target;
         code[0]=0x48;code[1]=0xb8;for(si=0;si<8;si++)code[2+si]=(BYTE)(t>>(si*8));code[10]=0xff;code[11]=0xe0;
         if(!VirtualProtect(best,12,PAGE_EXECUTE_READWRITE,&old))return 0;
         copy_bytes0(best,code,12);VirtualProtect(best,12,old,&old);
         return (DWORD)((ULONG_PTR)best-(ULONG_PTR)k32);
+    }
+    /* no zero-run in kernel32's executable sections (typical on Win7): fall
+     * back to a thunk in a small RXW pool allocated near the module, like
+     * extend_export_table does for its added-export trampolines. */
+    {
+        BYTE code[16];DWORD_PTR t=(DWORD_PTR)target;BYTE *slot;
+        if(!g_thunkpool||g_thunkused+16>256){
+            g_thunkpool=alloc_near(k32,256);
+            g_thunkused=0;
+            if(!g_thunkpool)return 0;
+        }
+        slot=g_thunkpool+g_thunkused;g_thunkused+=16;
+        code[0]=0x48;code[1]=0xb8;for(si=0;si<8;si++)code[2+si]=(BYTE)(t>>(si*8));code[10]=0xff;code[11]=0xe0;
+        copy_bytes0(slot,code,12);
+        return (DWORD)((ULONG_PTR)slot-(ULONG_PTR)k32);
     }
 }
 
@@ -276,6 +295,7 @@ static DWORD find_code_cave_and_write(HMODULE k32,void *target){
 typedef FARPROC (WINAPI *GPA_T)(HMODULE,LPCSTR);
 static GPA_T g_real_gpa;
 static void k32log2(const char *tag, DWORD a, DWORD b);
+static void k32logw(const char *tag, DWORD a, LPCWSTR w);
 
 FARPROC WINAPI hook_GetProcAddress(HMODULE mod, LPCSTR name) {
     HMODULE k32m=GetModuleHandleW(L"kernel32.dll");
@@ -531,11 +551,33 @@ static void k32log2(const char *tag, DWORD a, DWORD b) {
     lstrcatA(path,"rexk32w7.log");
     h=CreateFileA(path,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,NULL,FILE_END);
-    while(tag[pos]&&pos<70){buf[pos]=tag[pos];pos++;}
+    buf[pos++]='[';{DWORD p=GetCurrentProcessId();for(i=0;i<8;i++)buf[pos++]=hexdigits[(p>>(28-i*4))&15];}
+    buf[pos++]=']';
+    {DWORD j=0;while(tag[j]&&pos<100){buf[pos]=tag[j];pos++;j++;}}
     buf[pos++]=' ';for(i=0;i<8;i++)buf[pos++]=hexdigits[(a>>(28-i*4))&15];
     buf[pos++]=' ';for(i=0;i<8;i++)buf[pos++]=hexdigits[(b>>(28-i*4))&15];
     buf[pos++]='\r';buf[pos++]='\n';WriteFile(h,buf,pos,&n,NULL);CloseHandle(h);
 }
+
+/* debug build: log a tag plus a wide string (narrowed to ASCII, ? for non-ascii) */
+static void k32logw(const char *tag, DWORD a, LPCWSTR w) {
+    char path[MAX_PATH], buf[300];
+    HANDLE h; DWORD n, pos=0, i;
+    static const char hexdigits[]="0123456789abcdef";
+    n=GetTempPathA(MAX_PATH-30,path); if(!n||n>=MAX_PATH-30)return;
+    lstrcatA(path,"rexk32w7.log");
+    h=CreateFileA(path,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,NULL,FILE_END);
+    buf[pos++]='[';{DWORD p=GetCurrentProcessId();for(i=0;i<8;i++)buf[pos++]=hexdigits[(p>>(28-i*4))&15];}
+    buf[pos++]=']';
+    {DWORD j=0;while(tag[j]&&pos<100){buf[pos]=tag[j];pos++;j++;}}
+    buf[pos++]=' ';for(i=0;i<8;i++)buf[pos++]=hexdigits[(a>>(28-i*4))&15];
+    buf[pos++]=' ';
+    if(w){for(i=0;w[i]&&pos<280;i++)buf[pos++]=(w[i]<128)?(char)w[i]:'?';}
+    buf[pos++]='\r';buf[pos++]='\n';WriteFile(h,buf,pos,&n,NULL);CloseHandle(h);
+}
+
+
 
 /* rex's pipe ends come from Go's runtime, which opens overlapped-capable pipe
  * handles; a plain ReadFile there fails instantly with ERROR_IO_PENDING. Always
@@ -682,6 +724,7 @@ typedef BOOL (WINAPI *UPTA)(LPPROC_THREAD_ATTRIBUTE_LIST,DWORD,DWORD_PTR,PVOID,S
 BOOL WINAPI UpdateProcThreadAttribute(LPPROC_THREAD_ATTRIBUTE_LIST lpAttributeList, DWORD dwFlags, DWORD_PTR Attribute, PVOID lpValue, SIZE_T cbSize, PVOID lpPreviousValue, PSIZE_T lpReturnSize) {
     UPTA realfn=g_real_upta;
     if (!realfn) { HMODULE k32=GetModuleHandleW(L"kernel32.dll"); realfn=k32?(UPTA)GetProcAddress(k32,"UpdateProcThreadAttribute"):NULL; }
+    k32log2("upta-any",(DWORD)Attribute,cbSize);
     if (Attribute==(DWORD_PTR)0x00020016) {
         if (lpValue && cbSize>=sizeof(HANDLE)) {
             if ((ULONG_PTR)lpValue<=0xffff) g_last_pseudo=(HANDLE)lpValue;
@@ -864,6 +907,14 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
             }
         }
         k32log2("cpw-sshspawn", lpEnvironment ? (hasap ? hasap + 10 : 1) : 0, (DWORD)(ULONG_PTR)lpEnvironment);
+        if (lpEnvironment) {
+            LPCWSTR ep = (LPCWSTR)lpEnvironment;
+            while (*ep) {
+                DWORD eL = len_w7(ep);
+                if (eL > 22 && cmp_asc_w7(ep, "REX_SSH_ASKPASS_SOCKET=")) { k32logw("cpw-apsock", 0, ep + 22); break; }
+                ep += eL + 1;
+            }
+        }
     }
     envrewrite = rewrite_askpass_env_w7((LPCWSTR)lpEnvironment);
     if (envrewrite) lpEnvironment = envrewrite;
@@ -873,6 +924,8 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
     LPSTARTUPINFOW use=lpStartupInfo;
     ULONG_PTR slot;
     if (!realfn) { SetLastError(ERROR_PROC_NOT_FOUND); return FALSE; }
+    if (lpApplicationName) k32logw("cpw-app",dwCreationFlags,lpApplicationName);
+    if (lpCommandLine) k32logw("cpw-cmd",dwCreationFlags,lpCommandLine);
     slot=(ULONG_PTR)hp;
     /* Only pseudo-console spawns carry EXTENDED_STARTUPINFO_PRESENT with the
      * attribute list. Plain CreateProcessW calls (including winpty.dll's
