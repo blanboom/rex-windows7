@@ -8,6 +8,7 @@ typedef struct WAITER {
 } WAITER;
 
 static CRITICAL_SECTION g_wait_lock;
+static CRITICAL_SECTION g_ptrack_lock;
 static WAITER *g_waiters;
 static void install_hooks(void);
 BOOL WINAPI CreateProcessW(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
@@ -26,6 +27,7 @@ BOOL WINAPI DllMainCRTStartup(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         HANDLE hf;DWORD nw;char msg[]="k32w7 dllmain";char pa[MAX_PATH];
         InitializeCriticalSection(&g_wait_lock);
+        InitializeCriticalSection(&g_ptrack_lock);
         install_hooks();
         if(GetTempPathA(MAX_PATH-20,pa)){lstrcatA(pa,"rexk32w7.log");hf=CreateFileA(pa,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);if(hf!=INVALID_HANDLE_VALUE){SetFilePointer(hf,0,NULL,FILE_END);WriteFile(hf,msg,sizeof(msg)-1,&nw,NULL);CloseHandle(hf);}}
     } else if (reason == DLL_PROCESS_DETACH) {
@@ -307,6 +309,12 @@ FARPROC WINAPI hook_GetProcAddress(HMODULE mod, LPCSTR name) {
     return g_real_gpa(mod,name);
 }
 
+static PIMAGE_EXPORT_DIRECTORY mod_expdir(HMODULE m){
+    PIMAGE_DOS_HEADER d=(PIMAGE_DOS_HEADER)m;
+    PIMAGE_NT_HEADERS n=(PIMAGE_NT_HEADERS)((char*)m+d->e_lfanew);
+    DWORD rva=n->OptionalHeader.DataDirectory[0].VirtualAddress;
+    return rva?(PIMAGE_EXPORT_DIRECTORY)((char*)m+rva):NULL;
+}
 static void patch_export_entry(PIMAGE_EXPORT_DIRECTORY ed, HMODULE k32, const char *name, void *target) {
     DWORD *fnames=(DWORD*)((char*)k32+ed->AddressOfNames);
     WORD *fords=(WORD*)((char*)k32+ed->AddressOfNameOrdinals);
@@ -439,6 +447,360 @@ static void extend_export_table(PIMAGE_EXPORT_DIRECTORY ed, HMODULE k32) {
     }
 }
 
+/* ==== rex pipe traffic tracer (diagnostic, Win7 prompt-forwarding bug) ====
+ * Tracks handles whose pipe name contains "rex" (covers rex-ssh-askpass-* and
+ * the server pipes) and logs open/connect/read/write/close events with small
+ * data dumps to %TEMP%\rexpipe.log. Write buffers are valid at call time even
+ * for overlapped writes; reads are only dumped when they complete synchronously. */
+typedef HANDLE (WINAPI *CFW_T)(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
+typedef HANDLE (WINAPI *CNP_T)(LPCWSTR,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,LPSECURITY_ATTRIBUTES);
+typedef BOOL (WINAPI *RW_T)(HANDLE,LPVOID,DWORD,LPDWORD,LPOVERLAPPED);
+typedef BOOL (WINAPI *CNNT_T)(HANDLE,LPOVERLAPPED);
+typedef BOOL (WINAPI *CLH_T)(HANDLE);
+typedef BOOL (WINAPI *WNW_T)(LPCWSTR,DWORD);
+typedef BOOL (WINAPI *TNP_T)(HANDLE,LPVOID,DWORD,LPVOID,DWORD,LPDWORD,LPOVERLAPPED);
+typedef BOOL (WINAPI *DNP_T)(HANDLE);
+static CFW_T g_real_cfw;
+static CNP_T g_real_cnp;
+static RW_T g_real_rf, g_real_wf;
+static CNNT_T g_real_cnnt;
+static CLH_T g_real_clh;
+static WNW_T g_real_wnw;
+static TNP_T g_real_tnp;
+static DNP_T g_real_dnp;
+
+typedef HANDLE (WINAPI *CICP_T)(HANDLE,HANDLE,ULONG_PTR,DWORD);
+typedef BOOL (WINAPI *GQCS_T)(HANDLE,LPDWORD,PULONG_PTR,LPOVERLAPPED*,DWORD);
+typedef BOOL (WINAPI *GQCSEX_T)(HANDLE,void*,DWORD,LPDWORD,DWORD,BOOL);
+static CICP_T g_real_cicp;
+static GQCS_T g_real_gqcs;
+static GQCSEX_T g_real_gqcsex;
+typedef LONG NTSTATUS;
+typedef NTSTATUS (NTAPI *NTCNPF_T)(PHANDLE,DWORD,PVOID,PVOID,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,PVOID);
+static NTCNPF_T g_real_ntcnpf;
+typedef NTSTATUS (NTAPI *NTRF_T)(HANDLE,HANDLE,PVOID,PVOID,PVOID,PVOID,DWORD,PVOID,PVOID);
+typedef NTSTATUS (NTAPI *NTWF_T)(HANDLE,HANDLE,PVOID,PVOID,PVOID,const void*,DWORD,PVOID,PVOID);
+typedef NTSTATUS (NTAPI *NTFSCTL_T)(HANDLE,HANDLE,PVOID,PVOID,PVOID,DWORD,PVOID,DWORD,PVOID,DWORD);
+typedef NTSTATUS (NTAPI *NTWFSO_T)(HANDLE,BOOL,PVOID);
+static NTRF_T g_real_ntrf;
+static NTWF_T g_real_ntwf;
+static NTFSCTL_T g_real_ntfsctl;
+static NTWFSO_T g_real_ntwfso;
+typedef NTSTATUS (NTAPI *NTWFMO_T)(DWORD,PHANDLE,DWORD,BOOL,PVOID);
+typedef NTSTATUS (NTAPI *NTDE_T)(BOOL,PVOID);
+static NTWFMO_T g_real_ntwfmo;
+typedef NTSTATUS (NTAPI *NTDIOCF_T)(HANDLE,HANDLE,PVOID,PVOID,PVOID,DWORD,PVOID,DWORD,PVOID,DWORD);
+static NTDIOCF_T g_real_ntdiocf;
+typedef BOOL (WINAPI *DIOCTL_T)(HANDLE,DWORD,PVOID,DWORD,PVOID,DWORD,LPDWORD,LPOVERLAPPED);
+static DIOCTL_T g_real_dioctl;
+static NTDE_T g_real_ntde;
+static DWORD g_wlogcnt;
+
+#define PTRACK_MAX 96
+static HANDLE g_ptrack[PTRACK_MAX];
+
+static int g_trace_on=-1;
+static int trace_on(void){
+    if(g_trace_on<0){char b[8];DWORD n=GetEnvironmentVariableA("REXTRACE",b,sizeof(b));g_trace_on=(n>0&&b[0]=='1')?1:0;}
+    return g_trace_on;
+}
+static void plog(const char *tag, HANDLE h, const void *data, DWORD len) {
+    if(!g_trace_on)return;
+    char path[MAX_PATH], buf[420];
+    HANDLE hf; DWORD n, pos=0, i; const unsigned char *d=(const unsigned char*)data;
+    static const char hexd[]="0123456789abcdef";
+    DWORD pid=GetCurrentProcessId();
+    DWORD savedle=GetLastError();
+    n=GetTempPathA(MAX_PATH-30,path); if(!n||n>=MAX_PATH-30){SetLastError(savedle);return;}
+    lstrcatA(path,"rexpipe.log");
+    hf=CreateFileA(path,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(hf==INVALID_HANDLE_VALUE){SetLastError(savedle);return;}
+    SetFilePointer(hf,0,NULL,FILE_END);
+    /* pid tag */
+    buf[pos++]='[';
+    {   DWORD t=pid; char tmp[12]; int tc=0;
+        if(!t)tmp[tc++]='0';
+        while(t){tmp[tc++]=(char)('0'+t%10);t/=10;}
+        while(tc)buf[pos++]=tmp[--tc];
+    }
+    buf[pos++]=']';buf[pos++]=' ';
+    for(i=0;tag[i]&&pos<200;i++)buf[pos++]=tag[i];
+    buf[pos++]=' ';
+    /* handle hex */
+    {   ULONG_PTR hv=(ULONG_PTR)h; int started=0;
+        for(i=0;i<8;i++){int nib=(int)((hv>>( (7-i)*4 ))&15);
+            if(nib||started||i==7){buf[pos++]=hexd[nib];started=1;}
+        }
+    }
+    if(data&&len){
+        DWORD k=len>160?160:len;
+        buf[pos++]=' ';buf[pos++]='(';
+        {   DWORD t=len; char tmp[12]; int tc=0;
+            if(!t)tmp[tc++]='0';
+            while(t){tmp[tc++]=(char)('0'+t%10);t/=10;}
+            while(tc)buf[pos++]=tmp[--tc];
+        }
+        buf[pos++]=')';buf[pos++]=' ';
+        for(i=0;i<k&&pos<400;i++){
+            unsigned char c=d[i];
+            buf[pos++]=(c>=32&&c<127)?(char)c:'.';
+        }
+    }
+    buf[pos++]='\r';buf[pos++]='\n';
+    WriteFile(hf,buf,pos,&n,NULL);
+    CloseHandle(hf);
+    SetLastError(savedle);
+}
+
+static int wname_has_pipeword(LPCWSTR w) {
+    DWORD i; WCHAR c;
+    if(!w)return 0;
+    for(i=0;w[i];i++){
+        c=w[i];
+        if(c>=65&&c<=90)c=(WCHAR)(c+32);
+        if(c==112){
+            WCHAR c2=w[i+1],c3=w[i+2],c4=w[i+3];
+            if(c2>=65&&c2<=90)c2=(WCHAR)(c2+32);
+            if(c3>=65&&c3<=90)c3=(WCHAR)(c3+32);
+            if(c4>=65&&c4<=90)c4=(WCHAR)(c4+32);
+            if(c2==105&&c3==112&&c4==101)return 1;
+        }
+    }
+    return 0;
+}
+static int wname_has_rex(LPCWSTR w) {
+    if(!wname_has_pipeword(w))return 0;
+    /* case-insensitive scan for "rex" anywhere in the pipe path */
+    WCHAR c; DWORD i;
+    if(!w)return 0;
+    for(i=0;w[i];i++){
+        c=w[i];
+        if(c>='A'&&c<='Z')c=(WCHAR)(c+32);
+        if(c=='r'){
+            WCHAR c2=w[i+1],c3=w[i+2];
+            if(c2>='A'&&c2<='Z')c2=(WCHAR)(c2+32);
+            if(c3>='A'&&c3<='Z')c3=(WCHAR)(c3+32);
+            if(c2=='e'&&c3=='x')return 1;
+        }
+    }
+    return 0;
+}
+
+static void w2a(LPCWSTR w, char *out, DWORD cap) {
+    DWORD i=0;
+    if(!cap)return;
+    while(w&&w[i]&&i<cap-1){WCHAR c=w[i];out[i]=(c>=32&&c<127)?(char)c:'.';i++;}
+    out[i]=0;
+}
+
+static void ptrack_add(HANDLE h) {
+    int i;
+    EnterCriticalSection(&g_ptrack_lock);
+    for(i=0;i<PTRACK_MAX;i++)if(g_ptrack[i]==h){LeaveCriticalSection(&g_ptrack_lock);return;}
+    for(i=0;i<PTRACK_MAX;i++)if(!g_ptrack[i]){g_ptrack[i]=h;break;}
+    LeaveCriticalSection(&g_ptrack_lock);
+}
+static int ptrack_has(HANDLE h) {
+    int i,found=0;
+    EnterCriticalSection(&g_ptrack_lock);
+    for(i=0;i<PTRACK_MAX;i++)if(g_ptrack[i]==h){found=1;break;}
+    LeaveCriticalSection(&g_ptrack_lock);
+    return found;
+}
+static void ptrack_del(HANDLE h) {
+    int i;
+    EnterCriticalSection(&g_ptrack_lock);
+    for(i=0;i<PTRACK_MAX;i++)if(g_ptrack[i]==h){g_ptrack[i]=NULL;break;}
+    LeaveCriticalSection(&g_ptrack_lock);
+}
+
+HANDLE WINAPI hook_CreateFileW(LPCWSTR name,DWORD acc,DWORD share,LPSECURITY_ATTRIBUTES sa,DWORD disp,DWORD fl,HANDLE tpl) {
+    HANDLE h=g_real_cfw(name,acc,share,sa,disp,fl,tpl);
+    if(wname_has_rex(name)){
+        char nm[160];
+        DWORD le=GetLastError();
+        w2a(name,nm,sizeof(nm));
+        plog(h!=INVALID_HANDLE_VALUE?"cf-open":"cf-fail",h,nm,(DWORD)lstrlenA(nm));
+        if(h==INVALID_HANDLE_VALUE)plog("cf-err",(HANDLE)(ULONG_PTR)le,NULL,0);
+        if(h!=INVALID_HANDLE_VALUE)ptrack_add(h);
+        SetLastError(le);
+    }
+    return h;
+}
+HANDLE WINAPI hook_CreateNamedPipeW(LPCWSTR name,DWORD om,DWORD pm,DWORD inst,DWORD out,DWORD in,DWORD tmo,LPSECURITY_ATTRIBUTES sa) {
+    HANDLE h=g_real_cnp(name,om,pm,inst,out,in,tmo,sa);
+    if(wname_has_rex(name)){
+        char nm[160];
+        w2a(name,nm,sizeof(nm));
+        plog(h!=INVALID_HANDLE_VALUE?"cnp-create":"cnp-fail",h,nm,(DWORD)lstrlenA(nm));
+        if(h!=INVALID_HANDLE_VALUE)ptrack_add(h);
+    }
+    return h;
+}
+static int trk_auto(HANDLE h){
+    if(ptrack_has(h))return 1;
+    if(GetFileType(h)==FILE_TYPE_PIPE){ptrack_add(h);plog("pipe-auto",h,NULL,0);return 1;}
+    return 0;
+}
+BOOL WINAPI hook_ReadFile(HANDLE h,LPVOID buf,DWORD n,LPDWORD rd,LPOVERLAPPED ov) {
+    BOOL r; int tr=trk_auto(h);
+    if(!tr)return g_real_rf(h,buf,n,rd,ov);
+    r=g_real_rf(h,buf,n,rd,ov);
+    if(r&&rd&&*rd)plog("rd-sync",h,buf,*rd);
+    else if(!r&&GetLastError()==ERROR_IO_PENDING)plog("rd-pend",h,NULL,0);
+    else if(!r)plog("rd-err",(HANDLE)(ULONG_PTR)GetLastError(),NULL,0);
+    return r;
+}
+BOOL WINAPI hook_WriteFile(HANDLE h,LPCVOID buf,DWORD n,LPDWORD wr,LPOVERLAPPED ov) {
+    int tr=trk_auto(h);
+    BOOL r;
+    if(tr)plog(ov?"wr-ovl":"wr",h,buf,n);
+    r=g_real_wf(h,(LPVOID)buf,n,wr,ov);
+    if(tr&&!r)plog("wr-err",(HANDLE)(ULONG_PTR)GetLastError(),NULL,0);
+    return r;
+}
+BOOL WINAPI hook_ConnectNamedPipe(HANDLE h,LPOVERLAPPED ov) {
+    BOOL r=g_real_cnnt(h,ov);
+    DWORD le=GetLastError();
+    if(GetFileType(h)==FILE_TYPE_PIPE)plog(r?"cnn-ok":"cnn-wait",h,NULL,le);
+    return r;
+}
+NTSTATUS NTAPI hook_NtCreateNamedPipeFile(PHANDLE ph,DWORD acc,PVOID oa,PVOID iosb,DWORD share,DWORD cd,DWORD co,DWORD piptype,DWORD rmode,DWORD cmode,DWORD maxinst,DWORD inq,DWORD outq,PVOID defto){
+    NTSTATUS r;
+    if(acc==0x00100000&&oa){
+        typedef struct { USHORT Length; USHORT MaximumLength; PWSTR Buffer; } US;
+        typedef struct { ULONG Length; HANDLE RootDirectory; US *ObjectName; } OA;
+        OA *o=(OA*)oa;
+        if(o->ObjectName&&o->ObjectName->Buffer){
+            int askpass=0; int i;
+            for(i=0;i+10<(int)(o->ObjectName->Length/2);i++){
+                if((o->ObjectName->Buffer[i]=='a'||o->ObjectName->Buffer[i]=='A')&&
+                   (o->ObjectName->Buffer[i+1]=='s'||o->ObjectName->Buffer[i+1]=='S')&&
+                   (o->ObjectName->Buffer[i+2]=='k'||o->ObjectName->Buffer[i+2]=='K')){askpass=1;break;}
+            }
+            if(askpass){
+                plog("ntcnpf-syncinst",NULL,NULL,0);
+                if(cd==2){
+                    /* Win7 client attaches to first (never-accepted) instance;
+                       occupy it so clients land on rex's accept instance. */
+                    NTSTATUS rr=g_real_ntcnpf?g_real_ntcnpf(ph,acc,oa,iosb,share,cd,co,piptype,rmode,cmode,maxinst,inq,outq,defto):0xC0000001;
+                    if(rr==0){
+                        WCHAR cp[300]; int i=0,j;
+                        const WCHAR *nm=o->ObjectName->Buffer;
+                        int nl=o->ObjectName->Length/2;
+                        /* \??\pipe\X -> \.\pipe\X : skip leading \??\, prefix \.\ */
+                        cp[i++]=92;cp[i++]=92;cp[i++]='.';cp[i++]=92;
+                        for(j=0;j<nl&&i<290;j++){
+                            if(j<4){continue;} /* skip \??\ */
+                            cp[i++]=nm[j];
+                        }
+                        cp[i]=0;
+                        { HANDLE dc=g_real_cfw?g_real_cfw(cp,0x80000000|0x40000000,0,NULL,3,0,NULL):CreateFileW(cp,0x80000000|0x40000000,0,NULL,3,0,NULL);
+                          if(dc!=INVALID_HANDLE_VALUE){CloseHandle(dc);plog("occupy-ok",NULL,NULL,0);}
+                          else plog("occupy-fail",(HANDLE)(ULONG_PTR)GetLastError(),NULL,0); }
+                        plog("ntcnpf-ok",(HANDLE)(ULONG_PTR)*ph,NULL,0);
+                    }
+                    return rr;
+                }
+            }
+        }
+    }
+    r=g_real_ntcnpf?g_real_ntcnpf(ph,acc,oa,iosb,share,cd,co,piptype,rmode,cmode,maxinst,inq,outq,defto):0xC0000001;
+    { char st[16]; const char *hx="0123456789abcdef"; int i;
+      for(i=0;i<8;i++)st[i]=hx[(((DWORD)r)>>((7-i)*4))&15];
+      st[8]=0;
+      { char nm[140]; nm[0]=0;
+        if(oa){ 
+          typedef struct { USHORT Length; USHORT MaximumLength; PWSTR Buffer; } US;
+          typedef struct { ULONG Length; HANDLE RootDirectory; US *ObjectName; } OA;
+          OA *o=(OA*)oa;
+          if(o->ObjectName&&o->ObjectName->Buffer){
+            int i; DWORD ml=o->ObjectName->Length/2; if(ml>130)ml=130;
+            for(i=0;i<(int)ml;i++){ WCHAR wc=o->ObjectName->Buffer[i]; nm[i]=(wc<128)?(char)wc:'?'; }
+            nm[ml<130?ml:130]=0;
+          }
+        }
+        plog("ntcnpf-name",NULL,nm,(DWORD)lstrlenA(nm));
+      }
+      plog("ntcnpf",(HANDLE)(ULONG_PTR)(DWORD)r,st,8);
+      if(r==0&&ph){plog("ntcnpf-ok",(HANDLE)(ULONG_PTR)*ph,NULL,0);ptrack_add((HANDLE)(ULONG_PTR)*ph);}
+      { char pb[110]; const char *hx="0123456789abcdef"; DWORD v[10]={acc,share,cd,co,piptype,rmode,cmode,maxinst,inq,outq}; int i,j,p=0;
+        for(j=0;j<10;j++){ for(i=0;i<8;i++)pb[p++]=hx[(v[j]>>((7-i)*4))&15]; pb[p++]=' '; }
+        pb[p]=0; plog("ntcnpf-cfg",NULL,pb,p); }
+    }
+    return r;
+}
+static int nt_is_pipe_handle(HANDLE h){return GetFileType(h)==FILE_TYPE_PIPE;}
+NTSTATUS NTAPI hook_NtReadFile(HANDLE h,HANDLE ev,PVOID apc,PVOID ctx,PVOID iosb,PVOID buf,DWORD len,PVOID off,PVOID key){
+    NTSTATUS r=g_real_ntrf?g_real_ntrf(h,ev,apc,ctx,iosb,buf,len,off,key):0xC0000001;
+    if(nt_is_pipe_handle(h))plog("ntrd",h,NULL,(DWORD)r);
+    return r;
+}
+NTSTATUS NTAPI hook_NtWriteFile(HANDLE h,HANDLE ev,PVOID apc,PVOID ctx,PVOID iosb,const void* buf,DWORD len,PVOID off,PVOID key){
+    NTSTATUS r=g_real_ntwf?g_real_ntwf(h,ev,apc,ctx,iosb,buf,len,off,key):0xC0000001;
+    if(nt_is_pipe_handle(h))plog("ntwr",h,buf,len>0&&len<80?len:80);
+    return r;
+}
+NTSTATUS NTAPI hook_NtFsControlFile(HANDLE h,HANDLE ev,PVOID apc,PVOID ctx,PVOID iosb,DWORD code,PVOID inb,DWORD inlen,PVOID outb,DWORD outlen){
+    NTSTATUS r=g_real_ntfsctl?g_real_ntfsctl(h,ev,apc,ctx,iosb,code,inb,inlen,outb,outlen):0xC0000001;
+    if(nt_is_pipe_handle(h))plog("ntfsctl",h,NULL,code);
+    return r;
+}
+NTSTATUS NTAPI hook_NtWaitForSingleObject(HANDLE h,BOOL alertable,PVOID timeout){
+    NTSTATUS r=g_real_ntwfso(h,alertable,timeout);
+    if(g_wlogcnt<400&&nt_is_pipe_handle(h))plog("ntwait-pipe",h,NULL,(DWORD)r);
+    return r;
+}
+NTSTATUS NTAPI hook_NtWaitForMultipleObjects(DWORD n,PHANDLE hs,DWORD wtype,BOOL alertable,PVOID timeout){
+    NTSTATUS r;
+    if(g_wlogcnt++<800){DWORD i;for(i=0;i<n&&i<6;i++)if(nt_is_pipe_handle(hs[i]))plog("ntwaitmo-pipe",hs[i],NULL,wtype);}
+    r=g_real_ntwfmo(n,hs,wtype,alertable,timeout);
+    return r;
+}
+BOOL WINAPI hook_DeviceIoControl(HANDLE h,DWORD code,PVOID in,DWORD nin,PVOID out,DWORD nout,LPDWORD rd,LPOVERLAPPED ov){
+    BOOL r=g_real_dioctl?g_real_dioctl(h,code,in,nin,out,nout,rd,ov):FALSE;
+    if(GetFileType(h)==FILE_TYPE_PIPE){char cb[12];DWORD e=GetLastError();const char *hx="0123456789abcdef";int i;for(i=0;i<8;i++)cb[i]=hx[(code>>((7-i)*4))&15];cb[8]=0;plog("dioctl",h,cb,8);if(e)plog("dioctl-err",h,NULL,e);}
+    return r;
+}
+NTSTATUS NTAPI hook_NtDeviceIoControlFile(HANDLE h,HANDLE ev,PVOID apc,PVOID ctx,PVOID iosb,DWORD code,PVOID inb,DWORD inlen,PVOID outb,DWORD outlen){
+    NTSTATUS r=g_real_ntdiocf?g_real_ntdiocf(h,ev,apc,ctx,iosb,code,inb,inlen,outb,outlen):0xC0000001;
+    if(nt_is_pipe_handle(h))plog("ntdiocf",h,NULL,code);
+    return r;
+}
+HANDLE WINAPI hook_CreateIoCompletionPort(HANDLE fh,HANDLE ecp,ULONG_PTR key,DWORD nthreads){
+    HANDLE r=g_real_cicp?g_real_cicp(fh,ecp,key,nthreads):NULL;
+    if(fh!=NULL&&fh!=INVALID_HANDLE_VALUE)plog("iocp-assoc",fh,NULL,key);
+    else plog("iocp-create",r,NULL,nthreads);
+    return r;
+}
+BOOL WINAPI hook_GetQueuedCompletionStatus(HANDLE cp,LPDWORD nbytes,PULONG_PTR key,LPOVERLAPPED *ov,DWORD ms){
+    BOOL r=g_real_gqcs(cp,nbytes,key,ov,ms);
+    if(r&&ov&&*ov)plog("gqcs-ev",(HANDLE)cp,NULL,nbytes?*nbytes:0);
+    else if(!r){DWORD le=GetLastError();if(le!=WAIT_TIMEOUT)plog("gqcs-err",(HANDLE)(ULONG_PTR)le,NULL,0);}
+    return r;
+}
+BOOL WINAPI hook_CloseHandle(HANDLE h) {
+    if(ptrack_has(h)){plog("close",h,NULL,0);ptrack_del(h);}
+    return g_real_clh(h);
+}
+BOOL WINAPI hook_WaitNamedPipeW(LPCWSTR name,DWORD tmo) {
+    BOOL r=g_real_wnw(name,tmo);
+    if(wname_has_rex(name))plog(r?"wnp-ok":"wnp-fail",(HANDLE)(ULONG_PTR)GetLastError(),NULL,0);
+    return r;
+}
+BOOL WINAPI hook_TransactNamedPipe(HANDLE h,LPVOID in,DWORD nin,LPVOID out,DWORD nout,LPDWORD rd,LPOVERLAPPED ov) {
+    int tr=ptrack_has(h);
+    BOOL r;
+    if(tr)plog("tnp-in",h,in,nin);
+    r=g_real_tnp(h,in,nin,out,nout,rd,ov);
+    if(tr&&r&&rd&&*rd)plog("tnp-out",h,out,*rd);
+    return r;
+}
+BOOL WINAPI hook_DisconnectNamedPipe(HANDLE h) {
+    if(ptrack_has(h))plog("disc",h,NULL,0);
+    return g_real_dnp(h);
+}
+
 static void install_hooks(void) {
     HMODULE k32=GetModuleHandleW(L"kernel32.dll");
     PIMAGE_DOS_HEADER dos=(PIMAGE_DOS_HEADER)k32;
@@ -448,6 +810,15 @@ static void install_hooks(void) {
     g_real_upta=(UPTA_T)GetProcAddress(k32,"UpdateProcThreadAttribute");
     g_real_gpa=(GPA_T)GetProcAddress(k32,"GetProcAddress");
     g_real_lle=(LLE_T)GetProcAddress(k32,"LoadLibraryExW");
+    g_real_cfw=(CFW_T)GetProcAddress(k32,"CreateFileW");
+    g_real_cnp=(CNP_T)GetProcAddress(k32,"CreateNamedPipeW");
+    g_real_rf=(RW_T)GetProcAddress(k32,"ReadFile");
+    g_real_wf=(RW_T)GetProcAddress(k32,"WriteFile");
+    g_real_cnnt=(CNNT_T)GetProcAddress(k32,"ConnectNamedPipe");
+    g_real_clh=(CLH_T)GetProcAddress(k32,"CloseHandle");
+    g_real_wnw=(WNW_T)GetProcAddress(k32,"WaitNamedPipeW");
+    g_real_tnp=(TNP_T)GetProcAddress(k32,"TransactNamedPipe");
+    g_real_dnp=(DNP_T)GetProcAddress(k32,"DisconnectNamedPipe");
     if(!g_real_gpa)return;
     nt=(PIMAGE_NT_HEADERS)((char*)k32+dos->e_lfanew);
     if(nt->Signature!=IMAGE_NT_SIGNATURE)return;
@@ -458,6 +829,44 @@ static void install_hooks(void) {
     patch_export_entry(ed,k32,"UpdateProcThreadAttribute",(void*)UpdateProcThreadAttribute);
     patch_export_entry(ed,k32,"GetProcAddress",(void*)hook_GetProcAddress);
     patch_export_entry(ed,k32,"LoadLibraryExW",(void*)LoadLibraryExW);
+    if(trace_on()){
+    patch_export_entry(ed,k32,"CreateFileW",(void*)hook_CreateFileW);
+    patch_export_entry(ed,k32,"CreateNamedPipeW",(void*)hook_CreateNamedPipeW);
+    patch_export_entry(ed,k32,"ReadFile",(void*)hook_ReadFile);
+    patch_export_entry(ed,k32,"WriteFile",(void*)hook_WriteFile);
+    patch_export_entry(ed,k32,"ConnectNamedPipe",(void*)hook_ConnectNamedPipe);
+    patch_export_entry(ed,k32,"CloseHandle",(void*)hook_CloseHandle);
+    patch_export_entry(ed,k32,"WaitNamedPipeW",(void*)hook_WaitNamedPipeW);
+    patch_export_entry(ed,k32,"TransactNamedPipe",(void*)hook_TransactNamedPipe);
+    patch_export_entry(ed,k32,"DisconnectNamedPipe",(void*)hook_DisconnectNamedPipe);
+    }
+          g_real_dioctl=(DIOCTL_T)GetProcAddress(k32,"DeviceIoControl");
+          if(g_real_dioctl&&trace_on())patch_export_entry(ed,k32,"DeviceIoControl",(void*)hook_DeviceIoControl);
+    { HMODULE k32h=GetModuleHandleW(L"kernel32.dll");
+      g_real_cicp=(CICP_T)GetProcAddress(k32h,"CreateIoCompletionPort");
+      g_real_gqcs=(GQCS_T)GetProcAddress(k32h,"GetQueuedCompletionStatus");
+      g_real_gqcsex=(GQCSEX_T)GetProcAddress(k32h,"GetQueuedCompletionStatusEx");
+      if(trace_on()){
+      patch_export_entry(ed,k32,"CreateIoCompletionPort",(void*)hook_CreateIoCompletionPort);
+      patch_export_entry(ed,k32,"GetQueuedCompletionStatus",(void*)hook_GetQueuedCompletionStatus); }
+      { HMODULE nt=GetModuleHandleW(L"ntdll.dll");
+        if(nt){ g_real_ntcnpf=(NTCNPF_T)GetProcAddress(nt,"NtCreateNamedPipeFile");
+          if(g_real_ntcnpf)patch_export_entry(mod_expdir(nt),nt,"NtCreateNamedPipeFile",(void*)hook_NtCreateNamedPipeFile);
+          if(trace_on()){
+          g_real_ntrf=(NTRF_T)GetProcAddress(nt,"NtReadFile");
+          g_real_ntwf=(NTWF_T)GetProcAddress(nt,"NtWriteFile");
+          g_real_ntfsctl=(NTFSCTL_T)GetProcAddress(nt,"NtFsControlFile");
+          if(g_real_ntrf)patch_export_entry(mod_expdir(nt),nt,"NtReadFile",(void*)hook_NtReadFile);
+          if(g_real_ntwf)patch_export_entry(mod_expdir(nt),nt,"NtWriteFile",(void*)hook_NtWriteFile);
+          if(g_real_ntfsctl)patch_export_entry(mod_expdir(nt),nt,"NtFsControlFile",(void*)hook_NtFsControlFile);
+          g_real_ntwfso=(NTWFSO_T)GetProcAddress(nt,"NtWaitForSingleObject");
+          g_real_ntwfmo=(NTWFMO_T)GetProcAddress(nt,"NtWaitForMultipleObjects");
+          g_real_ntde=(NTDE_T)GetProcAddress(nt,"NtDelayExecution");
+          if(g_real_ntwfso)patch_export_entry(mod_expdir(nt),nt,"NtWaitForSingleObject",(void*)hook_NtWaitForSingleObject);
+          if(g_real_ntwfmo)patch_export_entry(mod_expdir(nt),nt,"NtWaitForMultipleObjects",(void*)hook_NtWaitForMultipleObjects);
+          g_real_ntdiocf=(NTDIOCF_T)GetProcAddress(nt,"NtDeviceIoControlFile");
+          if(g_real_ntdiocf)patch_export_entry(mod_expdir(nt),nt,"NtDeviceIoControlFile",(void*)hook_NtDeviceIoControlFile); } } }
+    }
 }
 
 /* Downlevel ConPTY emulation backed by winpty: the agent hosts a real hidden
@@ -914,6 +1323,14 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
                 if (eL > 22 && cmp_asc_w7(ep, "REX_SSH_ASKPASS_SOCKET=")) { k32logw("cpw-apsock", 0, ep + 22); break; }
                 ep += eL + 1;
             }
+        }
+    }
+    if ((lpCommandLine && contains_w7(lpCommandLine, L"ssh-tunnel")) && lpEnvironment) {
+        LPCWSTR ep=(LPCWSTR)lpEnvironment; int guard=0;
+        while(*ep&&guard<200){
+            DWORD eL=len_w7(ep);
+            if(eL>1)k32logw("cpw-tunenv",eL,ep);
+            ep+=eL+1; guard++;
         }
     }
     envrewrite = rewrite_askpass_env_w7((LPCWSTR)lpEnvironment);
