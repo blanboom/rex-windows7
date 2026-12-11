@@ -32,6 +32,7 @@ A compatibility layer and patch pipeline that makes the Windows build of [Rex](h
 | 密码内存缓存（同一会话新终端免密） | 通过 | 原版实证继承，机制未改动 |
 | GBK/中文输出（CP936→UTF-8 转码） | 通过 | QEMU |
 | winpty 交互式输入 | 通过 | QEMU |
+| 交互终端创建（伪控制台全链） | 通过 | QEMU（rex-server new → powershell 交互输入输出实测） |
 | 复杂 TUI / OSC 序列 | 通过 | QEMU |
 
 ### 原理
@@ -102,7 +103,7 @@ Rex targets Windows 10+. Three gaps are closed for Windows 7 (similar in spirit 
 2. **Missing ConPTY** — `k32w7.dll` implements a fake ConPTY (`CreatePseudoConsole` & friends) on top of the open-source **winpty** agent, with CP936(GBK)→UTF-8 transcoding.
 3. **Single-file direct launch** — `launcher/rex_onefile.c` is a self-extracting launcher producing the same on-disk layout as the official install (root `rex.exe` is the real patched binary, `bin/` holds the server runtime and OpenSSH). No registry writes, no persistent PATH pollution.
 
-Password and host-key handling is 100% Rex's native chain (ssh → `SSH_ASKPASS=rex-server.exe` → native rex GUI dialogs: "Enter Password" and the button-based "Trust This Host?"), including the native in-memory password cache. Verified end-to-end against a real sshd (authentication accepted, `known_hosts` written) and inside QEMU Windows 7.
+Password and host-key handling is 100% Rex's native chain (ssh → `SSH_ASKPASS=rex-server.exe` → native rex GUI dialogs: "Enter Password" and the button-based "Trust This Host?"), including the native in-memory password cache. Verified end-to-end against a real sshd (authentication accepted, `known_hosts` written). In QEMU Windows 7 the native chain fires end-to-end at process level (ssh-tunnel → ssh.exe → askpass with the exact prompt text); visual dialog capture is limited by software-rendering constraints of the emulated display.
 
 ### Open-source credits
 
