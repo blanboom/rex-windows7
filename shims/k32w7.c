@@ -801,6 +801,47 @@ BOOL WINAPI hook_DisconnectNamedPipe(HANDLE h) {
     return g_real_dnp(h);
 }
 
+/* Win7 anonymous pipes (CreatePipe) do not support overlapped I/O the way
+ * Windows 8+ does. Microsoft's OpenSSH client drives stdin/stdout with
+ * overlapped reads/writes, so over a plain CreatePipe pipe on Win7 the reads
+ * complete instantly with garbage/zero byte counts and ssh can never bridge
+ * rex's dial-stdio channel. Replace CreatePipe with an overlapped-capable
+ * pipe built from an (auto-uniquely-named) named pipe pair: both ends are
+ * opened with FILE_FLAG_OVERLAPPED, which is a strict superset of the
+ * synchronous semantics callers expect. */
+typedef BOOL (WINAPI *CP_T)(PHANDLE,PHANDLE,LPSECURITY_ATTRIBUTES,DWORD);
+static CP_T g_real_cp;
+static volatile long g_cp_seq;
+BOOL WINAPI hook_CreatePipe(PHANDLE pr, PHANDLE pw, LPSECURITY_ATTRIBUTES sa, DWORD size) {
+    WCHAR nm[96];
+    static const WCHAR hex[] = L"0123456789abcdef";
+    DWORD pid = GetCurrentProcessId();
+    long seq = InterlockedIncrement(&g_cp_seq);
+    int i;
+    DWORD bufsz;
+    HANDLE hs, cw;
+    static const WCHAR pre[] = L"\\\\.\\pipe\\k32cp";
+    int base;
+    for(i=0;pre[i];i++)nm[i]=pre[i];
+    base=i;
+    for(i=0;i<8;i++)nm[base+i]=hex[(pid>>(28-i*4))&15];
+    nm[base+8]=L'-';
+    for(i=0;i<8;i++)nm[base+9+i]=hex[((DWORD)seq>>(28-i*4))&15];
+    nm[base+17]=0;
+    bufsz=size?size:4096;
+    hs=CreateNamedPipeW(nm,PIPE_ACCESS_INBOUND|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,bufsz,bufsz,0,sa);
+    if(hs==INVALID_HANDLE_VALUE)goto fallback;
+    cw=(g_real_cfw?g_real_cfw:CreateFileW)(nm,GENERIC_WRITE,0,sa,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,NULL);
+    if(cw==INVALID_HANDLE_VALUE){CloseHandle(hs);goto fallback;}
+    *pr=hs;*pw=cw;
+    plog("cp-ovl",hs,cw,0);
+    return TRUE;
+fallback:
+    if(g_real_cp)return g_real_cp(pr,pw,sa,size);
+    SetLastError(ERROR_INVALID_FUNCTION);
+    return FALSE;
+}
+
 static void install_hooks(void) {
     HMODULE k32=GetModuleHandleW(L"kernel32.dll");
     PIMAGE_DOS_HEADER dos=(PIMAGE_DOS_HEADER)k32;
@@ -829,6 +870,8 @@ static void install_hooks(void) {
     patch_export_entry(ed,k32,"UpdateProcThreadAttribute",(void*)UpdateProcThreadAttribute);
     patch_export_entry(ed,k32,"GetProcAddress",(void*)hook_GetProcAddress);
     patch_export_entry(ed,k32,"LoadLibraryExW",(void*)LoadLibraryExW);
+    g_real_cp=(CP_T)GetProcAddress(k32,"CreatePipe");
+    patch_export_entry(ed,k32,"CreatePipe",(void*)hook_CreatePipe);
     if(trace_on()){
     patch_export_entry(ed,k32,"CreateFileW",(void*)hook_CreateFileW);
     patch_export_entry(ed,k32,"CreateNamedPipeW",(void*)hook_CreateNamedPipeW);
