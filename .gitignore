@@ -1,0 +1,10 @@
+# test harness build artifacts and experiment variants
+shims/*.exe
+shims/k32t*.dll
+shims/k32w7-*.dll
+shims/k32w7dbg*.dll
+shims/answer*.txt
+shims/tt*.bat
+shims/tunans*.bat
+shims/*.ps1
+launcher/*.o
