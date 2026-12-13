@@ -1469,6 +1469,7 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
         hsi.cb = sizeof(hsi);
         hsi.dwFlags |= STARTF_USESHOWWINDOW;
         hsi.wShowWindow = SW_HIDE;
+        flags &= ~(DWORD)0x00080000; /* hsi is plain STARTUPINFOW, not STARTUPINFOEXW */
         use = &hsi;
         k32log2("createproc-hideconsole",flags,0);
     }
