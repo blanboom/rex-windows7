@@ -61,6 +61,21 @@ static void append_hex64(char **p, unsigned long long v) {
     }
 }
 
+static HANDLE open_u32log(void) {
+    WCHAR path[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, path);
+    static const WCHAR name[] = L"rexu32w7.log";
+    DWORD i;
+    HANDLE h;
+    if (n && n + sizeof(name) / sizeof(name[0]) < MAX_PATH) {
+        for (i = 0; name[i]; i++) path[n++] = name[i];
+        path[n] = 0;
+        h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) return h;
+    }
+    return CreateFileW(L"C:\\Users\\Public\\rexu32w7.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
 static void u32log5(const char *tag, unsigned long long a, unsigned long long b, unsigned long long c, unsigned long long d, unsigned long long e) {
     char buf[256];
     char *p = buf;
@@ -73,7 +88,7 @@ static void u32log5(const char *tag, unsigned long long a, unsigned long long b,
     append_chars(&p, " d="); append_hex64(&p, d);
     append_chars(&p, " e="); append_hex64(&p, e);
     append_chars(&p, "\r\n");
-    h = CreateFileW(L"C:\\Users\\Public\\rexu32w7.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    h = open_u32log();
     if (h == INVALID_HANDLE_VALUE) return;
     WriteFile(h, buf, (DWORD)(p - buf), &written, NULL);
     CloseHandle(h);
@@ -107,7 +122,7 @@ static void u32log_create(DWORD ex, PCWSTR cls, PCWSTR name, DWORD style, int x,
     append_chars(&p, " ret="); append_hex64(&p, (ULONG_PTR)ret);
     append_chars(&p, " err="); append_hex64(&p, err);
     append_chars(&p, "\r\n");
-    fh = CreateFileW(L"C:\\Users\\Public\\rexu32w7.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    fh = open_u32log();
     if (fh == INVALID_HANDLE_VALUE) return;
     WriteFile(fh, buf, (DWORD)(p - buf), &written, NULL);
     CloseHandle(fh);
@@ -158,6 +173,8 @@ BOOL WINAPI IsWindowVisible(HWND hwnd) {
     return ret;
 }
 
+static int find_prop(HWND hwnd);
+
 LONG_PTR WINAPI SetWindowLongPtrW(HWND hwnd, int index, LONG_PTR value) {
     typedef LONG_PTR (WINAPI *SWLP)(HWND, int, LONG_PTR);
     SWLP realfn = (SWLP)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowLongPtrW");
@@ -168,10 +185,23 @@ LONG_PTR WINAPI SetWindowLongPtrW(HWND hwnd, int index, LONG_PTR value) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return 0;
     }
+    if (index == GWLP_WNDPROC && find_prop(hwnd) >= 0) {
+        LONG_PTR defproc = (LONG_PTR)GetProcAddress(GetModuleHandleW(L"user32.dll"), "DefWindowProcW");
+        if (value == defproc) {
+            u32log5("SetWindowLongPtrW-accesskit-uninstall-fake", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)index, (unsigned long long)value, 0, 0);
+            SetLastError(0);
+            return defproc;
+        }
+    }
     SetLastError(0);
     ret = realfn(hwnd, index, value);
     err = GetLastError();
     u32log5("SetWindowLongPtrW", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)index, (unsigned long long)value, (unsigned long long)ret, err);
+    if (!ret && index == GWLP_WNDPROC && find_prop(hwnd) >= 0) {
+        u32log5("SetWindowLongPtrW-accesskit-fake", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)index, (unsigned long long)value, 0, err);
+        SetLastError(0);
+        return (LONG_PTR)GetProcAddress(GetModuleHandleW(L"user32.dll"), "DefWindowProcW");
+    }
     SetLastError(err);
     return ret;
 }
@@ -195,16 +225,22 @@ BOOL WINAPI SetPropW(HWND hwnd, PCWSTR lpString, HANDLE hData) {
     typedef BOOL (WINAPI *SPW)(HWND, PCWSTR, HANDLE); SPW realfn = (SPW)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetPropW"); BOOL ok = realfn ? realfn(hwnd, lpString, hData) : FALSE;
     DWORD realerr = GetLastError();
     int slot;
-    if (is_accesskit_prop(lpString)) u32log5("SetPropW", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)(ULONG_PTR)lpString, (unsigned long long)(ULONG_PTR)hData, ok, realerr);
-    if (ok || !is_accesskit_prop(lpString)) return ok;
+    int accesskit = is_accesskit_prop(lpString);
+    if (accesskit) u32log5("SetPropW", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)(ULONG_PTR)lpString, (unsigned long long)(ULONG_PTR)hData, ok, realerr);
+    if (!accesskit) return ok;
     slot = find_prop(hwnd);
     if (slot < 0) {
         int i;
         for (i = 0; i < PROP_SLOTS; i++) if (!prop_hwnds[i]) { slot = i; break; }
     }
-    if (slot < 0) return FALSE;
+    if (slot < 0) slot = 0;
     prop_hwnds[slot] = hwnd;
     prop_values[slot] = hData;
+    if (!ok) {
+        u32log5("SetPropW-accesskit-fake", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)(ULONG_PTR)lpString, (unsigned long long)(ULONG_PTR)hData, ok, realerr);
+        SetLastError(0);
+        return TRUE;
+    }
     return TRUE;
 }
 
@@ -223,10 +259,10 @@ HANDLE WINAPI RemovePropW(HWND hwnd, PCWSTR lpString) {
     DWORD realerr = GetLastError();
     int slot;
     if (is_accesskit_prop(lpString)) u32log5("RemovePropW", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)(ULONG_PTR)lpString, (unsigned long long)(ULONG_PTR)value, realerr, 0);
-    if (value || !is_accesskit_prop(lpString)) return value;
+    if (!is_accesskit_prop(lpString)) return value;
     slot = find_prop(hwnd);
-    if (slot < 0) return NULL;
-    value = prop_values[slot];
+    if (slot < 0) return value;
+    if (!value) value = prop_values[slot];
     prop_hwnds[slot] = NULL;
     prop_values[slot] = NULL;
     return value;
