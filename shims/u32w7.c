@@ -185,6 +185,14 @@ LONG_PTR WINAPI SetWindowLongPtrW(HWND hwnd, int index, LONG_PTR value) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return 0;
     }
+    if (index == GWLP_WNDPROC && find_prop(hwnd) >= 0) {
+        LONG_PTR defproc = (LONG_PTR)GetProcAddress(GetModuleHandleW(L"user32.dll"), "DefWindowProcW");
+        if (value == defproc) {
+            u32log5("SetWindowLongPtrW-accesskit-uninstall-fake", (unsigned long long)(ULONG_PTR)hwnd, (unsigned long long)index, (unsigned long long)value, 0, 0);
+            SetLastError(0);
+            return defproc;
+        }
+    }
     SetLastError(0);
     ret = realfn(hwnd, index, value);
     err = GetLastError();
