@@ -61,18 +61,18 @@ static int path_entry_equal_w7(LPCWSTR a, DWORD alen, LPCWSTR b) {
     return 1;
 }
 
-static int path_contains_entry_w7(LPCWSTR path, LPCWSTR entry) {
-    LPCWSTR start = path;
-    LPCWSTR p;
-    if (!path || !entry || !entry[0]) return 0;
-    for (p = path;; p++) {
-        if (*p == L';' || *p == 0) {
-            if (path_entry_equal_w7(start, (DWORD)(p - start), entry)) return 1;
-            if (!*p) break;
-            start = p + 1;
-        }
-    }
-    return 0;
+static int path_has_runtime_prefix_w7(LPCWSTR path, LPCWSTR dir, LPCWSTR bindir) {
+    LPCWSTR p = path;
+    LPCWSTR start;
+    if (!path) return 0;
+    start = p;
+    while (*p && *p != L';') p++;
+    if (!path_entry_equal_w7(start, (DWORD)(p - start), dir)) return 0;
+    if (!*p) return 0;
+    start = p + 1;
+    p = start;
+    while (*p && *p != L';') p++;
+    return path_entry_equal_w7(start, (DWORD)(p - start), bindir);
 }
 
 /* Keep the extraction layout usable when the real rex.exe is launched
@@ -119,20 +119,20 @@ static void prepend_runtime_dirs_w7(HINSTANCE inst) {
     if (oldlen) GetEnvironmentVariableW(L"PATH", oldpath, oldlen + 1);
     else oldpath[0] = 0;
 
-    missing[0] = 0;
-    if (!path_contains_entry_w7(oldpath, dir)) {
-        for (i = 0; dir[i]; i++) missing[out++] = dir[i];
-        missing[out++] = L';';
-    }
-    if (!path_contains_entry_w7(oldpath, bindir)) {
-        for (i = 0; bindir[i]; i++) missing[out++] = bindir[i];
-        missing[out++] = L';';
-    }
-    missing[out] = 0;
-    if (!out) {
+    if (path_has_runtime_prefix_w7(oldpath, dir, bindir)) {
         LocalFree(oldpath);
         return;
     }
+
+    /* Keep rex's own bin ahead of any system OpenSSH even when an inherited
+     * PATH already mentions it later. Child processes inherit this canonical
+     * prefix and skip the rewrite, so the entries are not prepended forever. */
+    missing[0] = 0;
+    for (i = 0; dir[i]; i++) missing[out++] = dir[i];
+    missing[out++] = L';';
+    for (i = 0; bindir[i]; i++) missing[out++] = bindir[i];
+    missing[out++] = L';';
+    missing[out] = 0;
 
     newpath = (LPWSTR)LocalAlloc(LMEM_FIXED, (out + oldlen + 2) * sizeof(WCHAR));
     if (newpath) {
@@ -146,6 +146,122 @@ static void prepend_runtime_dirs_w7(HINSTANCE inst) {
     LocalFree(oldpath);
 }
 
+static void append_wide_w7(LPWSTR dst, LPCWSTR src) {
+    while (*dst) dst++;
+    while (*src) *dst++ = *src++;
+    *dst = 0;
+}
+
+static void append_ascii_w7(LPWSTR dst, const char *src) {
+    while (*dst) dst++;
+    while (*src) *dst++ = (WCHAR)*src++;
+    *dst = 0;
+}
+
+static int module_dir_w7(HINSTANCE inst, LPWSTR out, DWORD cap) {
+    WCHAR mod[MAX_PATH];
+    DWORD n;
+    DWORD i;
+    if (!out || cap < 2) return 0;
+    n = GetModuleFileNameW(inst, mod, MAX_PATH - 1);
+    if (!n || n >= MAX_PATH - 1 || n + 1 > cap) return 0;
+    for (i = 0; i < n; i++) out[i] = mod[i];
+    out[n] = 0;
+    while (n > 0 && out[n] != L'\\') n--;
+    out[n] = 0;
+    return out[0] != 0;
+}
+
+static const char *install_shim_names_w7[] = {
+    "k32w7.dll", "ntw7.dll", "u32w7.dll", "uiaw7.dll",
+    "k32w7xxx.dll", "w7bcryptprimitiv.dll",
+    0
+};
+
+static WCHAR install_shim_dir_w7[MAX_PATH];
+
+static void copy_install_shims_w7(LPCWSTR installdir) {
+    WCHAR src[MAX_PATH + 80];
+    WCHAR dst[MAX_PATH + 80];
+    DWORD i;
+    if (!install_shim_dir_w7[0] || !installdir || !installdir[0]) return;
+    if (path_entry_equal_w7(installdir, lenw_local_w7(installdir), install_shim_dir_w7)) return;
+    for (i = 0; install_shim_names_w7[i]; i++) {
+        HANDLE hs;
+        HANDLE hd;
+        DWORD ssz;
+        DWORD dsz = 0xffffffff;
+        src[0] = 0;
+        append_wide_w7(src, install_shim_dir_w7);
+        append_ascii_w7(src, "\\");
+        append_ascii_w7(src, install_shim_names_w7[i]);
+        dst[0] = 0;
+        append_wide_w7(dst, installdir);
+        append_ascii_w7(dst, "\\");
+        append_ascii_w7(dst, install_shim_names_w7[i]);
+
+        hs = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (hs == INVALID_HANDLE_VALUE) continue;
+        ssz = GetFileSize(hs, NULL);
+        CloseHandle(hs);
+        hd = CreateFileW(dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (hd != INVALID_HANDLE_VALUE) {
+            dsz = GetFileSize(hd, NULL);
+            CloseHandle(hd);
+        }
+        if (dsz != ssz) CopyFileW(src, dst, FALSE);
+    }
+}
+
+static DWORD WINAPI install_repair_thread_w7(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        HKEY hk;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Superlogical.Rex",
+                0, KEY_READ, &hk) == ERROR_SUCCESS) {
+            WCHAR buf[MAX_PATH];
+            DWORD blen = sizeof(buf);
+            DWORD type = 0;
+            if (RegQueryValueExW(hk, L"InstallLocation", NULL, &type,
+                    (LPBYTE)buf, &blen) == ERROR_SUCCESS && type == REG_SZ) {
+                DWORD chars = blen / sizeof(WCHAR);
+                DWORD n;
+                if (chars >= MAX_PATH) chars = MAX_PATH - 1;
+                buf[chars] = 0;
+                n = lenw_local_w7(buf);
+                while (n && buf[n - 1] == L'\\') buf[--n] = 0;
+                if (n) copy_install_shims_w7(buf);
+            }
+            RegCloseKey(hk);
+        }
+        Sleep(1500);
+    }
+    return 0;
+}
+
+static int process_is_rex_exe_w7(void) {
+    WCHAR path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH - 1);
+    static const WCHAR tail[] = L"rex.exe";
+    DWORD tl = 7;
+    DWORD i;
+    if (!n || n >= MAX_PATH - 1 || n < tl) return 0;
+    for (i = 0; i < tl; i++) {
+        if (lower_path_w7(path[n - tl + i]) != tail[i]) return 0;
+    }
+    return n == tl || path[n - tl - 1] == L'\\';
+}
+
+/* Recreate the old installer repair without a separate proxy process: while
+ * the real rex.exe is running, copy the shim DLLs beside any custom install
+ * location that Rex's own setup writes to the uninstall registry key. */
+static void start_install_repair_w7(HINSTANCE inst) {
+    if (!process_is_rex_exe_w7()) return;
+    if (!module_dir_w7(inst, install_shim_dir_w7, MAX_PATH)) return;
+    CreateThread(NULL, 0, install_repair_thread_w7, NULL, 0, NULL);
+}
+
 BOOL WINAPI DllMainCRTStartup(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_k32inst=inst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
@@ -153,6 +269,7 @@ BOOL WINAPI DllMainCRTStartup(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         InitializeCriticalSection(&g_wait_lock);
         InitializeCriticalSection(&g_ptrack_lock);
         prepend_runtime_dirs_w7(inst);
+        start_install_repair_w7(inst);
         install_hooks();
         if(GetTempPathA(MAX_PATH-20,pa)){lstrcatA(pa,"rexk32w7.log");hf=CreateFileA(pa,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);if(hf!=INVALID_HANDLE_VALUE){SetFilePointer(hf,0,NULL,FILE_END);WriteFile(hf,msg,sizeof(msg)-1,&nw,NULL);CloseHandle(hf);}}
     } else if (reason == DLL_PROCESS_DETACH) {
