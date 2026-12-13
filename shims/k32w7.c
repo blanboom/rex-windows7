@@ -1342,10 +1342,23 @@ static LPWSTR rewrite_askpass_env_w7(LPCWSTR env) {
     }
 }
 
+static int hidden_console_target_w7(LPCWSTR app, LPCWSTR cmd) {
+    static const WCHAR *names[] = {
+        L"winpty-agent.exe", L"rex-server.exe", L"openconsole.exe",
+        L"ssh.exe", L"cmd.exe", L"powershell.exe"
+    };
+    DWORD i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if ((app && contains_w7(app, names[i])) || (cmd && contains_w7(cmd, names[i]))) return 1;
+    }
+    return 0;
+}
+
 BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation) {
     CPW realfn=g_real_cpw;
     HMODULE k32;
     STARTUPINFOEXW7 ex;
+    STARTUPINFOW hsi;
     LPWSTR envrewrite = NULL;
     if(!realfn){k32=GetModuleHandleW(L"kernel32.dll");realfn=k32?(CPW)GetProcAddress(k32,"CreateProcessW"):NULL;}
     if ((lpCommandLine && contains_w7(lpCommandLine, L"ssh.exe")) || (lpApplicationName && contains_w7(lpApplicationName, L"ssh.exe"))) {
@@ -1445,6 +1458,20 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
         flags &= ~(DWORD)0x00080000; /* EXTENDED_STARTUPINFO_PRESENT */
         k32log2("createproc-pseudo",(DWORD)slot,(DWORD)(ULONG_PTR)ex.StartupInfo.hStdInput);
         g_last_pseudo=NULL;
+    }
+    if (hidden_console_target_w7(lpApplicationName,lpCommandLine)) {
+        DWORD zi;
+        if (use) {
+            copy_bytes7(&hsi,use,sizeof(hsi));
+        } else {
+            for (zi = 0; zi < sizeof(hsi); zi++) ((unsigned char *)&hsi)[zi] = 0;
+        }
+        hsi.cb = sizeof(hsi);
+        hsi.dwFlags |= STARTF_USESHOWWINDOW;
+        hsi.wShowWindow = SW_HIDE;
+        flags &= ~(DWORD)0x00080000; /* hsi is plain STARTUPINFOW, not STARTUPINFOEXW */
+        use = &hsi;
+        k32log2("createproc-hideconsole",flags,0);
     }
     {
         WCHAR rewritten[2048];
