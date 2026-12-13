@@ -40,12 +40,119 @@ typedef HMODULE (WINAPI *LLE_T)(LPCWSTR,HANDLE,DWORD);
 static LLE_T g_real_lle;
 
 static HINSTANCE g_k32inst;
+
+static WCHAR lower_path_w7(WCHAR c) {
+    if (c >= L'A' && c <= L'Z') return (WCHAR)(c + (L'a' - L'A'));
+    return c;
+}
+
+static DWORD lenw_local_w7(LPCWSTR s) {
+    DWORD n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int path_entry_equal_w7(LPCWSTR a, DWORD alen, LPCWSTR b) {
+    DWORD i;
+    if (alen != lenw_local_w7(b)) return 0;
+    for (i = 0; i < alen; i++) {
+        if (lower_path_w7(a[i]) != lower_path_w7(b[i])) return 0;
+    }
+    return 1;
+}
+
+static int path_contains_entry_w7(LPCWSTR path, LPCWSTR entry) {
+    LPCWSTR start = path;
+    LPCWSTR p;
+    if (!path || !entry || !entry[0]) return 0;
+    for (p = path;; p++) {
+        if (*p == L';' || *p == 0) {
+            if (path_entry_equal_w7(start, (DWORD)(p - start), entry)) return 1;
+            if (!*p) break;
+            start = p + 1;
+        }
+    }
+    return 0;
+}
+
+/* Keep the extraction layout usable when the real rex.exe is launched
+ * directly by Explorer or third-party software. The shim is always beside
+ * rex.exe in the root layout (and beside rex-server.exe in bin), so adding
+ * its directory and the adjacent bin directory replaces the old proxy's
+ * process-local PATH injection without another launcher process. */
+static void prepend_runtime_dirs_w7(HINSTANCE inst) {
+    WCHAR mod[MAX_PATH];
+    WCHAR dir[MAX_PATH];
+    WCHAR bindir[MAX_PATH];
+    WCHAR missing[(MAX_PATH * 2) + 4];
+    DWORD n;
+    DWORD i;
+    DWORD out = 0;
+    DWORD need;
+    LPWSTR oldpath;
+    LPWSTR newpath;
+    DWORD oldlen;
+
+    n = GetModuleFileNameW(inst, mod, MAX_PATH - 1);
+    if (!n || n >= MAX_PATH - 1) return;
+    for (i = 0; i < n; i++) dir[i] = mod[i];
+    dir[n] = 0;
+    while (n > 0 && dir[n] != L'\\') n--;
+    dir[n] = 0;
+    if (!dir[0]) return;
+
+    for (i = 0; dir[i] && i < MAX_PATH - 5; i++) bindir[i] = dir[i];
+    bindir[i] = 0;
+    i = lenw_local_w7(bindir);
+    if (i + 4 < MAX_PATH) {
+        bindir[i++] = L'\\';
+        bindir[i++] = L'b';
+        bindir[i++] = L'i';
+        bindir[i++] = L'n';
+        bindir[i] = 0;
+    }
+
+    need = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    oldlen = need ? need - 1 : 0;
+    oldpath = (LPWSTR)LocalAlloc(LMEM_FIXED, (oldlen + 1) * sizeof(WCHAR));
+    if (!oldpath) return;
+    if (oldlen) GetEnvironmentVariableW(L"PATH", oldpath, oldlen + 1);
+    else oldpath[0] = 0;
+
+    missing[0] = 0;
+    if (!path_contains_entry_w7(oldpath, dir)) {
+        for (i = 0; dir[i]; i++) missing[out++] = dir[i];
+        missing[out++] = L';';
+    }
+    if (!path_contains_entry_w7(oldpath, bindir)) {
+        for (i = 0; bindir[i]; i++) missing[out++] = bindir[i];
+        missing[out++] = L';';
+    }
+    missing[out] = 0;
+    if (!out) {
+        LocalFree(oldpath);
+        return;
+    }
+
+    newpath = (LPWSTR)LocalAlloc(LMEM_FIXED, (out + oldlen + 2) * sizeof(WCHAR));
+    if (newpath) {
+        DWORD p = 0;
+        for (i = 0; i < out; i++) newpath[p++] = missing[i];
+        for (i = 0; i < oldlen; i++) newpath[p++] = oldpath[i];
+        newpath[p] = 0;
+        SetEnvironmentVariableW(L"PATH", newpath);
+        LocalFree(newpath);
+    }
+    LocalFree(oldpath);
+}
+
 BOOL WINAPI DllMainCRTStartup(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_k32inst=inst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         HANDLE hf;DWORD nw;char msg[]="k32w7 dllmain";char pa[MAX_PATH];
         InitializeCriticalSection(&g_wait_lock);
         InitializeCriticalSection(&g_ptrack_lock);
+        prepend_runtime_dirs_w7(inst);
         install_hooks();
         if(GetTempPathA(MAX_PATH-20,pa)){lstrcatA(pa,"rexk32w7.log");hf=CreateFileA(pa,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);if(hf!=INVALID_HANDLE_VALUE){SetFilePointer(hf,0,NULL,FILE_END);WriteFile(hf,msg,sizeof(msg)-1,&nw,NULL);CloseHandle(hf);}}
     } else if (reason == DLL_PROCESS_DETACH) {
