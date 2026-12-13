@@ -205,7 +205,6 @@ static void delete_stale(LPCWSTR rootslash) {
         "rex-real.exe", "rex-askpass.exe", "ssh-real.exe", "ssh.exe",
         "rex-core.exe", "rex-proxy-backup.exe",
         "bin\\d3d11.dll", "bin\\d3d11kb.dll", "bin\\dxgi.dll", "bin\\dxgikb.dll", "bin\\D3D10Warp.dll",
-        "d3d11.dll", "d3d11kb.dll", "dxgi.dll", "dxgikb.dll", "D3D10Warp.dll",
         0
     };
     int i;

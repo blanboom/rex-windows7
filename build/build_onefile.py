@@ -17,6 +17,14 @@ for f in ['k32w7.dll','ntw7.dll','u32w7.dll','uiaw7.dll','k32w7xxx.dll','w7bcryp
     else:
         print('MISSING root shim', f)
 
+# Optional GPU translation/runtime DLLs. They are external redistributables and
+# therefore not required for a base package, but when present in RexWin7 they
+# must stay beside rex.exe; deleting them breaks DXVK/Vulkan rendering.
+for f in ['d3d11.dll','dxgi.dll','vulkan-1.dll']:
+    p = base + '/' + f
+    if os.path.exists(p):
+        add(p, f)
+
 # --- bin layout: server runtime + patched server/OpenConsole + stock ssh suite ---
 sd = base + '/server'
 srvcount = 0
