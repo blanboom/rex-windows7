@@ -196,7 +196,6 @@ EXPORTS
   CreatePrivateObjectSecurityEx=advapi32.CreatePrivateObjectSecurityEx
   CreatePrivateObjectSecurityWithMultipleInheritance=advapi32.CreatePrivateObjectSecurityWithMultipleInheritance
   CreateProcessAsUserA=advapi32.CreateProcessAsUserA
-  CreateProcessAsUserW=advapi32.CreateProcessAsUserW
   CreateProcessWithLogonW=advapi32.CreateProcessWithLogonW
   CreateProcessWithTokenW=advapi32.CreateProcessWithTokenW
   CreateRestrictedToken=advapi32.CreateRestrictedToken

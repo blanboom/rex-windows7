@@ -1,5 +1,17 @@
 #include <windows.h>
 
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+typedef struct _CREATEFILE2_EXTENDED_PARAMETERS {
+    DWORD dwSize;
+    DWORD dwFileAttributes;
+    DWORD dwFileFlags;
+    DWORD dwSecurityQosFlags;
+    LPSECURITY_ATTRIBUTES lpSecurityAttributes;
+    HANDLE hTemplateFile;
+} CREATEFILE2_EXTENDED_PARAMETERS, *PCREATEFILE2_EXTENDED_PARAMETERS,
+    *LPCREATEFILE2_EXTENDED_PARAMETERS;
+#endif
+
 typedef struct WAITER {
     struct WAITER *next;
     VOID *address;
@@ -13,11 +25,17 @@ static WAITER *g_waiters;
 static void install_hooks(void);
 BOOL WINAPI CreateProcessW(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 BOOL WINAPI UpdateProcThreadAttribute(LPPROC_THREAD_ATTRIBUTE_LIST,DWORD,DWORD_PTR,PVOID,SIZE_T,PVOID,PSIZE_T);
+HRESULT WINAPI CreatePseudoConsole(COORD size, HANDLE hInput, HANDLE hOutput, DWORD dwFlags, HANDLE *phPC);
+HRESULT WINAPI ResizePseudoConsole(HANDLE hPC, COORD size);
+VOID WINAPI ClosePseudoConsole(HANDLE hPC);
 
 typedef BOOL (WINAPI *CPW_T)(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 typedef BOOL (WINAPI *UPTA_T)(LPPROC_THREAD_ATTRIBUTE_LIST,DWORD,DWORD_PTR,PVOID,SIZE_T,PVOID,PSIZE_T);
+typedef BOOL (WINAPI *CPAUW_T)(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 static CPW_T g_real_cpw;
 static UPTA_T g_real_upta;
+static CPAUW_T g_real_cpauw;
+BOOL WINAPI CreateProcessAsUserW(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 typedef HMODULE (WINAPI *LLE_T)(LPCWSTR,HANDLE,DWORD);
 static LLE_T g_real_lle;
 
@@ -910,6 +928,13 @@ static void install_hooks(void) {
           g_real_ntdiocf=(NTDIOCF_T)GetProcAddress(nt,"NtDeviceIoControlFile");
           if(g_real_ntdiocf)patch_export_entry(mod_expdir(nt),nt,"NtDeviceIoControlFile",(void*)hook_NtDeviceIoControlFile); } } }
     }
+    {
+        HMODULE adv = LoadLibraryW(L"advapi32.dll");
+        if (adv) {
+            g_real_cpauw = (CPAUW_T)GetProcAddress(adv,"CreateProcessAsUserW");
+            if (g_real_cpauw) patch_export_entry(mod_expdir(adv),adv,"CreateProcessAsUserW",(void*)CreateProcessAsUserW);
+        }
+    }
 }
 
 /* Downlevel ConPTY emulation backed by winpty: the agent hosts a real hidden
@@ -1354,10 +1379,55 @@ static int hidden_console_target_w7(LPCWSTR app, LPCWSTR cmd) {
     return 0;
 }
 
+BOOL WINAPI CreateProcessAsUserW(HANDLE hToken, LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation) {
+    CPAUW_T realfn = g_real_cpauw;
+    DWORD stdout_handle = 0;
+    if (lpStartupInfo) stdout_handle = (DWORD)(ULONG_PTR)lpStartupInfo->hStdOutput;
+    k32log2("cpauw-any",dwCreationFlags,stdout_handle);
+    if ((dwCreationFlags & 0x00080000) != 0) {
+        /* Rex uses CreateProcessAsUserW together with
+         * PROC_THREAD_ATTRIBUTE_HANDLE_LIST to pass its readiness pipe. The
+         * Windows 7 advapi32 wrapper drops that extended startup data. Call
+         * kernel32's CreateProcessInternalW directly: it accepts the user token
+         * needed for Rex's reduced-rights child while preserving the attribute
+         * list that advapi32 loses. */
+        typedef BOOL (WINAPI *CPIW_T)(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION,PHANDLE);
+        static CPIW_T internalfn;
+        HMODULE k32;
+        BOOL ok;
+        DWORD le;
+        if (!internalfn) {
+            k32 = GetModuleHandleW(L"kernel32.dll");
+            if (k32) internalfn = (CPIW_T)GetProcAddress(k32,"CreateProcessInternalW");
+        }
+        k32log2("cpauw-internal",dwCreationFlags,(DWORD)(ULONG_PTR)hToken);
+        if (!internalfn) {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+            return FALSE;
+        }
+        ok = internalfn(hToken,lpApplicationName,lpCommandLine,lpProcessAttributes,
+                        lpThreadAttributes,bInheritHandles,dwCreationFlags,
+                        lpEnvironment,lpCurrentDirectory,lpStartupInfo,
+                        lpProcessInformation,NULL);
+        le = GetLastError();
+        k32log2(ok?"cpauw-internal-ok":"cpauw-internal-fail",le,(DWORD)bInheritHandles);
+        SetLastError(le);
+        return ok;
+    }
+    if (!realfn) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
+    return realfn(hToken,lpApplicationName,lpCommandLine,lpProcessAttributes,
+                  lpThreadAttributes,bInheritHandles,dwCreationFlags,lpEnvironment,
+                  lpCurrentDirectory,lpStartupInfo,lpProcessInformation);
+}
+
 BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation) {
     CPW realfn=g_real_cpw;
     HMODULE k32;
     STARTUPINFOEXW7 ex;
+    STARTUPINFOEXW7 hex;
     STARTUPINFOW hsi;
     LPWSTR envrewrite = NULL;
     if(!realfn){k32=GetModuleHandleW(L"kernel32.dll");realfn=k32?(CPW)GetProcAddress(k32,"CreateProcessW"):NULL;}
@@ -1461,17 +1531,27 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
     }
     if (hidden_console_target_w7(lpApplicationName,lpCommandLine)) {
         DWORD zi;
-        if (use) {
-            copy_bytes7(&hsi,use,sizeof(hsi));
+        if ((flags & 0x00080000) && use) {
+            /* Preserve PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Rex passes its
+             * readiness pipe to rex-server this way; discarding the attribute
+             * list makes the child start but never report readiness. */
+            copy_bytes7(&hex,use,sizeof(hex));
+            hex.StartupInfo.cb = sizeof(hex);
+            hex.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+            hex.StartupInfo.wShowWindow = SW_HIDE;
+            use = &hex.StartupInfo;
         } else {
-            for (zi = 0; zi < sizeof(hsi); zi++) ((unsigned char *)&hsi)[zi] = 0;
+            if (use) {
+                copy_bytes7(&hsi,use,sizeof(hsi));
+            } else {
+                for (zi = 0; zi < sizeof(hsi); zi++) ((unsigned char *)&hsi)[zi] = 0;
+            }
+            hsi.cb = sizeof(hsi);
+            hsi.dwFlags |= STARTF_USESHOWWINDOW;
+            hsi.wShowWindow = SW_HIDE;
+            use = &hsi;
         }
-        hsi.cb = sizeof(hsi);
-        hsi.dwFlags |= STARTF_USESHOWWINDOW;
-        hsi.wShowWindow = SW_HIDE;
-        flags &= ~(DWORD)0x00080000; /* hsi is plain STARTUPINFOW, not STARTUPINFOEXW */
-        use = &hsi;
-        k32log2("createproc-hideconsole",flags,0);
+        k32log2("createproc-hideconsole",flags,(DWORD)(ULONG_PTR)(use?((STARTUPINFOW*)use)->hStdOutput:0));
     }
     {
         WCHAR rewritten[2048];
