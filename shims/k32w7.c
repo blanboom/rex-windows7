@@ -32,10 +32,13 @@ VOID WINAPI ClosePseudoConsole(HANDLE hPC);
 typedef BOOL (WINAPI *CPW_T)(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 typedef BOOL (WINAPI *UPTA_T)(LPPROC_THREAD_ATTRIBUTE_LIST,DWORD,DWORD_PTR,PVOID,SIZE_T,PVOID,PSIZE_T);
 typedef BOOL (WINAPI *CPAUW_T)(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
+typedef BOOL (WINAPI *GTI_T)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
 static CPW_T g_real_cpw;
 static UPTA_T g_real_upta;
 static CPAUW_T g_real_cpauw;
+static GTI_T g_real_gti;
 BOOL WINAPI CreateProcessAsUserW(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
+BOOL WINAPI GetTokenInformation(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
 typedef HMODULE (WINAPI *LLE_T)(LPCWSTR,HANDLE,DWORD);
 static LLE_T g_real_lle;
 
@@ -747,7 +750,7 @@ static int trace_on(void){
     return g_trace_on;
 }
 static void plog(const char *tag, HANDLE h, const void *data, DWORD len) {
-    if(!g_trace_on)return;
+    if(!trace_on())return;
     char path[MAX_PATH], buf[420];
     HANDLE hf; DWORD n, pos=0, i; const unsigned char *d=(const unsigned char*)data;
     static const char hexd[]="0123456789abcdef";
@@ -914,13 +917,13 @@ NTSTATUS NTAPI hook_NtCreateNamedPipeFile(PHANDLE ph,DWORD acc,PVOID oa,PVOID io
         typedef struct { ULONG Length; HANDLE RootDirectory; US *ObjectName; } OA;
         OA *o=(OA*)oa;
         if(o->ObjectName&&o->ObjectName->Buffer){
-            int askpass=0; int i;
-            for(i=0;i+10<(int)(o->ObjectName->Length/2);i++){
-                if((o->ObjectName->Buffer[i]=='a'||o->ObjectName->Buffer[i]=='A')&&
-                   (o->ObjectName->Buffer[i+1]=='s'||o->ObjectName->Buffer[i+1]=='S')&&
-                   (o->ObjectName->Buffer[i+2]=='k'||o->ObjectName->Buffer[i+2]=='K')){askpass=1;break;}
+            int isrex=0; int i;
+            for(i=0;i+2<(int)(o->ObjectName->Length/2);i++){
+                if((o->ObjectName->Buffer[i]=='r'||o->ObjectName->Buffer[i]=='R')&&
+                   (o->ObjectName->Buffer[i+1]=='e'||o->ObjectName->Buffer[i+1]=='E')&&
+                   (o->ObjectName->Buffer[i+2]=='x'||o->ObjectName->Buffer[i+2]=='X')){isrex=1;break;}
             }
-            if(askpass){
+            if(isrex){
                 plog("ntcnpf-syncinst",NULL,NULL,0);
                 if(cd==2){
                     /* Win7 client attaches to first (never-accepted) instance;
@@ -1157,6 +1160,13 @@ static void install_hooks(void) {
         if (adv) {
             g_real_cpauw = (CPAUW_T)GetProcAddress(adv,"CreateProcessAsUserW");
             if (g_real_cpauw) patch_export_entry(mod_expdir(adv),adv,"CreateProcessAsUserW",(void*)CreateProcessAsUserW);
+            /* Win8 added token pseudo-handles such as GetCurrentProcessToken()
+             * ((HANDLE)-4). Go's x/sys/windows uses those handles with the
+             * system advapi32 implementation, but Win7 advapi32 rejects them
+             * as invalid. Keep advapi32 as the system DLL while patching only
+             * this process's export entry to the compatibility wrapper below. */
+            g_real_gti = (GTI_T)GetProcAddress(adv,"GetTokenInformation");
+            if (g_real_gti) patch_export_entry(mod_expdir(adv),adv,"GetTokenInformation",(void*)GetTokenInformation);
         }
     }
 }
@@ -1608,36 +1618,10 @@ BOOL WINAPI CreateProcessAsUserW(HANDLE hToken, LPCWSTR lpApplicationName, LPWST
     DWORD stdout_handle = 0;
     if (lpStartupInfo) stdout_handle = (DWORD)(ULONG_PTR)lpStartupInfo->hStdOutput;
     k32log2("cpauw-any",dwCreationFlags,stdout_handle);
-    if ((dwCreationFlags & 0x00080000) != 0) {
-        /* Rex uses CreateProcessAsUserW together with
-         * PROC_THREAD_ATTRIBUTE_HANDLE_LIST to pass its readiness pipe. The
-         * Windows 7 advapi32 wrapper drops that extended startup data. Call
-         * kernel32's CreateProcessInternalW directly: it accepts the user token
-         * needed for Rex's reduced-rights child while preserving the attribute
-         * list that advapi32 loses. */
-        typedef BOOL (WINAPI *CPIW_T)(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION,PHANDLE);
-        static CPIW_T internalfn;
-        HMODULE k32;
-        BOOL ok;
-        DWORD le;
-        if (!internalfn) {
-            k32 = GetModuleHandleW(L"kernel32.dll");
-            if (k32) internalfn = (CPIW_T)GetProcAddress(k32,"CreateProcessInternalW");
-        }
-        k32log2("cpauw-internal",dwCreationFlags,(DWORD)(ULONG_PTR)hToken);
-        if (!internalfn) {
-            SetLastError(ERROR_PROC_NOT_FOUND);
-            return FALSE;
-        }
-        ok = internalfn(hToken,lpApplicationName,lpCommandLine,lpProcessAttributes,
-                        lpThreadAttributes,bInheritHandles,dwCreationFlags,
-                        lpEnvironment,lpCurrentDirectory,lpStartupInfo,
-                        lpProcessInformation,NULL);
-        le = GetLastError();
-        k32log2(ok?"cpauw-internal-ok":"cpauw-internal-fail",le,(DWORD)bInheritHandles);
-        SetLastError(le);
-        return ok;
-    }
+    /* Win7 advapi32 CreateProcessAsUserW does preserve
+     * PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Calling CreateProcessInternalW
+     * directly instead returns ERROR_FILE_NOT_FOUND for the same extended
+     * startup info, so always use the real API. */
     if (!realfn) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return FALSE;
@@ -1847,7 +1831,7 @@ BOOL WINAPI OpenThreadToken(HANDLE ThreadHandle, DWORD DesiredAccess, BOOL OpenA
 BOOL WINAPI GetTokenInformation(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS TokenInformationClass, LPVOID TokenInformation, DWORD TokenInformationLength, PDWORD ReturnLength) {
     typedef BOOL (WINAPI *GTI)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
     HMODULE adv = advapi32_module();
-    GTI realfn = adv ? (GTI)GetProcAddress(adv, "GetTokenInformation") : NULL;
+    GTI realfn = g_real_gti;
     OPT openproc = adv ? (OPT)GetProcAddress(adv, "OpenProcessToken") : NULL;
     HANDLE realtoken = TokenHandle;
     HANDLE opened = NULL;
