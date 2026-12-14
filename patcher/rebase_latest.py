@@ -27,7 +27,6 @@ MAIN_IMPORT_REPLS = {
 }
 
 SERVER_REPLS = [
-    (b'advapi32.dll', b'k32w7xxx.dll'),
     (b'bcryptprimitives.dll', b'w7bcryptprimitiv.dll'),
     (b'KERNEL32.dll', b'k32w7.dll'),
     (b'ntdll.dll', b'ntw7.dll'),
@@ -86,9 +85,12 @@ def patch_server(data):
         width = len(dd.dll) + 1
         data[off:off + width] = new + b'\0' * (width - len(new))
         print('  server import redirect', dd.dll.decode(), '->', new.decode())
-    # Go-string substitutions (lazy-load targets missing on win7)
-    for old, new in [(b'advapi32.dll', b'k32w7xxx.dll'),
-                     (b'bcryptprimitives.dll', b'w7bcryptprimitiv.dll')]:
+    # Go-string substitutions (lazy-load targets missing on win7). Do not
+    # rewrite advapi32.dll to the app-local k32w7xxx.dll here: x/sys/windows
+    # uses NewLazySystemDLL, which deliberately loads only from System32, so
+    # that rewrite makes even existing Win7 advapi32 entry points fail to load.
+    # The security/SDDL functions needed by wireguard-go exist in Win7 advapi32.
+    for old, new in [(b'bcryptprimitives.dll', b'w7bcryptprimitiv.dll')]:
         n = subst_bytes(data, old, new)
         print('  server subst', old.decode(), '->', new.decode(), 'count', n)
     # wide-char bcryptprimitives
