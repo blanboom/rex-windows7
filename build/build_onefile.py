@@ -61,6 +61,20 @@ for src, arc in files:
         continue
     seen.add(arc)
     data = open(src, 'rb').read()
+    if arc.lower() == 'bin\\api-ms-win-core-synch-l1-2-0.dll':
+        # The stock Win8+ API-set forwarder sends WaitOnAddress/WakeByAddress*
+        # to kernel32, where these exports do not exist on Win7. k32w7.dll is
+        # already part of the payload and implements the Win8 replacements.
+        patched = bytearray(data)
+        for name in (b'WaitOnAddress', b'WakeByAddressAll', b'WakeByAddressSingle'):
+            old = b'kernel32.' + name + b'\0'
+            new = b'k32w7.' + name + b'\0'
+            pos = patched.find(old)
+            if pos < 0:
+                print('missing synch forwarder string', name)
+                continue
+            patched[pos:pos + len(old)] = new + b'\0' * (len(old) - len(new))
+        data = bytes(patched)
     nb = arc.encode('utf-8')
     blob += struct.pack('<I', len(nb)) + nb + struct.pack('<Q', len(data)) + data
 

@@ -27,7 +27,6 @@ MAIN_IMPORT_REPLS = {
 }
 
 SERVER_REPLS = [
-    (b'advapi32.dll', b'k32w7xxx.dll'),
     (b'bcryptprimitives.dll', b'w7bcryptprimitiv.dll'),
     (b'KERNEL32.dll', b'k32w7.dll'),
     (b'ntdll.dll', b'ntw7.dll'),
@@ -37,6 +36,12 @@ GUID2 = bytes.fromhex('1c3ac85072e0484c87b03630fa36a6d0')
 GUID1 = bytes.fromhex('ec66717bc721ae44b21ac9ae321ae369')
 SITE_PREFIX = bytes.fromhex('488b4c2450488b01488d15')
 SITE_TAIL = bytes.fromhex('4c8d442468ff5030')
+# rex only retries D3D11 device creation without the debug layer for
+# DXGI_ERROR_SDK_COMPONENT_MISSING. Win7's d3d11.dll instead returns E_FAIL
+# when D3D11_1SDKLayers.dll is absent. Replace the cmp with a jump to a small
+# .text-padding trampoline which accepts either error and then enters the
+# existing guarded retry path once without D3D11_CREATE_DEVICE_DEBUG.
+D3D11_DEBUG_CMP = bytes.fromhex('3d2d007a88')
 
 
 def subst_bytes(data, old, new):
@@ -80,9 +85,12 @@ def patch_server(data):
         width = len(dd.dll) + 1
         data[off:off + width] = new + b'\0' * (width - len(new))
         print('  server import redirect', dd.dll.decode(), '->', new.decode())
-    # Go-string substitutions (lazy-load targets missing on win7)
-    for old, new in [(b'advapi32.dll', b'k32w7xxx.dll'),
-                     (b'bcryptprimitives.dll', b'w7bcryptprimitiv.dll')]:
+    # Go-string substitutions (lazy-load targets missing on win7). Do not
+    # rewrite advapi32.dll to the app-local k32w7xxx.dll here: x/sys/windows
+    # uses NewLazySystemDLL, which deliberately loads only from System32, so
+    # that rewrite makes even existing Win7 advapi32 entry points fail to load.
+    # The security/SDDL functions needed by wireguard-go exist in Win7 advapi32.
+    for old, new in [(b'bcryptprimitives.dll', b'w7bcryptprimitiv.dll')]:
         n = subst_bytes(data, old, new)
         print('  server subst', old.decode(), '->', new.decode(), 'count', n)
     # wide-char bcryptprimitives
@@ -179,6 +187,53 @@ def rebuild_zip(entries, total_len):
     return out
 
 
+def find_text_padding(data, pe, needed):
+    """Return the file offset of a zero padding run in an executable section."""
+    best = None
+    for sec in pe.sections:
+        if not (sec.Characteristics & 0x20000000):  # IMAGE_SCN_MEM_EXECUTE
+            continue
+        start = sec.PointerToRawData
+        end = start + sec.SizeOfRawData
+        pos = start
+        while pos < end:
+            if data[pos]:
+                pos += 1
+                continue
+            run_end = pos + 1
+            while run_end < end and not data[run_end]:
+                run_end += 1
+            if run_end - pos >= needed:
+                best = pos
+            pos = run_end
+    return best
+
+
+def patch_d3d11_debug_fallback(data, pe):
+    pos = data.find(D3D11_DEBUG_CMP)
+    if pos < 0 or data.find(D3D11_DEBUG_CMP, pos + 1) >= 0:
+        raise RuntimeError('D3D11 debug-layer fallback patch site not unique/found')
+    cave = find_text_padding(data, pe, 64)
+    if cave is None:
+        raise RuntimeError('executable padding for D3D11 fallback trampoline not found')
+
+    site_rva = pe.get_rva_from_offset(pos)
+    cave_rva = pe.get_rva_from_offset(cave)
+    back_rva = site_rva + 8  # original test cl,dl; the overwritten sete bytes are skipped
+    tramp = bytearray()
+    tramp += bytes.fromhex('3d2d007a88')  # cmp eax, DXGI_ERROR_SDK_COMPONENT_MISSING
+    tramp += b'\x74\x0e'                 # je retry
+    tramp += bytes.fromhex('3d05400080')  # cmp eax, E_FAIL
+    tramp += b'\x74\x07'                 # je retry
+    tramp += b'\x31\xd2'                 # xor edx,edx
+    tramp += b'\xe9' + struct.pack('<i', back_rva - (cave_rva + 21))
+    tramp += b'\xb2\x01'                 # retry: mov dl,1
+    tramp += b'\xe9' + struct.pack('<i', back_rva - (cave_rva + 28))
+    data[cave:cave + len(tramp)] = tramp
+    data[pos:pos + 5] = b'\xe9' + struct.pack('<i', cave_rva - (site_rva + 5))
+    print('patched D3D11 debug-layer fallback at fileoff', hex(pos), 'trampoline', hex(cave))
+
+
 def main(inp, outp):
     data = bytearray(open(inp, 'rb').read())
     pe = pefile.PE(inp, fast_load=True)
@@ -228,6 +283,8 @@ def main(inp, outp):
 
     if zero_cert_table(data, pe):
         print('main cert table zeroed')
+
+    patch_d3d11_debug_fallback(data, pe)
 
     # ---- embedded zip surgery ----
     zstart, zend, zf = find_embedded_zip(bytes(data))
