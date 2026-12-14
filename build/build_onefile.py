@@ -6,9 +6,8 @@ files = []
 def add(src, arcname):
     files.append((src, arcname.replace('/', '\\')))
 
-# --- root layout: thin proxy as rex.exe + real patched binary as rex-core.exe + shims ---
-add('rexwin7proxy/rexproxy.exe', 'rex.exe')
-add(base + '/rex.exe', 'rex-core.exe')
+# --- root layout: the real patched binary is rex.exe itself, plus shims ---
+add(base + '/rex.exe', 'rex.exe')
 for f in ['k32w7.dll','ntw7.dll','u32w7.dll','uiaw7.dll','k32w7xxx.dll','w7bcryptprimitiv.dll']:
     p = base + '/server/' + f
     if not os.path.exists(p):
@@ -17,6 +16,14 @@ for f in ['k32w7.dll','ntw7.dll','u32w7.dll','uiaw7.dll','k32w7xxx.dll','w7bcryp
         add(p, f)
     else:
         print('MISSING root shim', f)
+
+# Optional GPU translation/runtime DLLs. They are external redistributables and
+# therefore not required for a base package, but when present in RexWin7 they
+# must stay beside rex.exe; deleting them breaks DXVK/Vulkan rendering.
+for f in ['d3d11.dll','dxgi.dll','vulkan-1.dll']:
+    p = base + '/' + f
+    if os.path.exists(p):
+        add(p, f)
 
 # --- bin layout: server runtime + patched server/OpenConsole + stock ssh suite ---
 sd = base + '/server'

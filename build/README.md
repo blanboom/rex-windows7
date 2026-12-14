@@ -17,6 +17,8 @@ RexWin7/
   server/pathw7.dll、rtw7.dll、dxw7.dll
   server/winpty.dll、winpty-agent.exe  <- third_party/winpty/
   openssh/           <- Microsoft Win32-OpenSSH release 解压出的 ssh.exe/scp.exe/sftp.exe 等
+  d3d11.dll、dxgi.dll    <- 可选：DXVK 1.10.3 x64，用于 Vulkan GPU 路径
+  vulkan-1.dll           <- 可选：Vulkan loader，用于 Vulkan GPU 路径
 ```
 
 然后：
@@ -37,5 +39,7 @@ python build_onefile.py ..\launcher\rexonefile.exe Rex-Win7-onefile.exe
 - `server/*.dll` — the shim DLLs from `shims/prebuilt/` (or built from source)
 - `server/winpty.dll`, `winpty-agent.exe` — from `third_party/winpty/`
 - `openssh/` — the Microsoft Win32-OpenSSH release binaries
+- `d3d11.dll`, `dxgi.dll` — optional DXVK 1.10.3 x64 files for the Vulkan GPU path
+- `vulkan-1.dll` — optional Vulkan loader for the Vulkan GPU path
 
 Then run `python build_onefile.py ..\launcher\rexonefile.exe Rex-Win7-onefile.exe`.

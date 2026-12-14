@@ -1,5 +1,17 @@
 #include <windows.h>
 
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+typedef struct _CREATEFILE2_EXTENDED_PARAMETERS {
+    DWORD dwSize;
+    DWORD dwFileAttributes;
+    DWORD dwFileFlags;
+    DWORD dwSecurityQosFlags;
+    LPSECURITY_ATTRIBUTES lpSecurityAttributes;
+    HANDLE hTemplateFile;
+} CREATEFILE2_EXTENDED_PARAMETERS, *PCREATEFILE2_EXTENDED_PARAMETERS,
+    *LPCREATEFILE2_EXTENDED_PARAMETERS;
+#endif
+
 typedef struct WAITER {
     struct WAITER *next;
     VOID *address;
@@ -13,21 +25,251 @@ static WAITER *g_waiters;
 static void install_hooks(void);
 BOOL WINAPI CreateProcessW(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 BOOL WINAPI UpdateProcThreadAttribute(LPPROC_THREAD_ATTRIBUTE_LIST,DWORD,DWORD_PTR,PVOID,SIZE_T,PVOID,PSIZE_T);
+HRESULT WINAPI CreatePseudoConsole(COORD size, HANDLE hInput, HANDLE hOutput, DWORD dwFlags, HANDLE *phPC);
+HRESULT WINAPI ResizePseudoConsole(HANDLE hPC, COORD size);
+VOID WINAPI ClosePseudoConsole(HANDLE hPC);
 
 typedef BOOL (WINAPI *CPW_T)(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 typedef BOOL (WINAPI *UPTA_T)(LPPROC_THREAD_ATTRIBUTE_LIST,DWORD,DWORD_PTR,PVOID,SIZE_T,PVOID,PSIZE_T);
+typedef BOOL (WINAPI *CPAUW_T)(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 static CPW_T g_real_cpw;
 static UPTA_T g_real_upta;
+static CPAUW_T g_real_cpauw;
+BOOL WINAPI CreateProcessAsUserW(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 typedef HMODULE (WINAPI *LLE_T)(LPCWSTR,HANDLE,DWORD);
 static LLE_T g_real_lle;
 
 static HINSTANCE g_k32inst;
+
+static WCHAR lower_path_w7(WCHAR c) {
+    if (c >= L'A' && c <= L'Z') return (WCHAR)(c + (L'a' - L'A'));
+    return c;
+}
+
+static DWORD lenw_local_w7(LPCWSTR s) {
+    DWORD n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int path_entry_equal_w7(LPCWSTR a, DWORD alen, LPCWSTR b) {
+    DWORD i;
+    if (alen != lenw_local_w7(b)) return 0;
+    for (i = 0; i < alen; i++) {
+        if (lower_path_w7(a[i]) != lower_path_w7(b[i])) return 0;
+    }
+    return 1;
+}
+
+static int path_has_runtime_prefix_w7(LPCWSTR path, LPCWSTR dir, LPCWSTR bindir) {
+    LPCWSTR p = path;
+    LPCWSTR start;
+    if (!path) return 0;
+    start = p;
+    while (*p && *p != L';') p++;
+    if (!path_entry_equal_w7(start, (DWORD)(p - start), dir)) return 0;
+    if (!*p) return 0;
+    start = p + 1;
+    p = start;
+    while (*p && *p != L';') p++;
+    return path_entry_equal_w7(start, (DWORD)(p - start), bindir);
+}
+
+/* Keep the extraction layout usable when the real rex.exe is launched
+ * directly by Explorer or third-party software. The shim is always beside
+ * rex.exe in the root layout (and beside rex-server.exe in bin), so adding
+ * its directory and the adjacent bin directory replaces the old proxy's
+ * process-local PATH injection without another launcher process. */
+static void prepend_runtime_dirs_w7(HINSTANCE inst) {
+    WCHAR mod[MAX_PATH];
+    WCHAR dir[MAX_PATH];
+    WCHAR bindir[MAX_PATH];
+    WCHAR missing[(MAX_PATH * 2) + 4];
+    DWORD n;
+    DWORD i;
+    DWORD out = 0;
+    DWORD need;
+    LPWSTR oldpath;
+    LPWSTR newpath;
+    DWORD oldlen;
+
+    n = GetModuleFileNameW(inst, mod, MAX_PATH - 1);
+    if (!n || n >= MAX_PATH - 1) return;
+    for (i = 0; i < n; i++) dir[i] = mod[i];
+    dir[n] = 0;
+    while (n > 0 && dir[n] != L'\\') n--;
+    dir[n] = 0;
+    if (!dir[0]) return;
+
+    for (i = 0; dir[i] && i < MAX_PATH - 5; i++) bindir[i] = dir[i];
+    bindir[i] = 0;
+    i = lenw_local_w7(bindir);
+    if (i + 4 < MAX_PATH) {
+        bindir[i++] = L'\\';
+        bindir[i++] = L'b';
+        bindir[i++] = L'i';
+        bindir[i++] = L'n';
+        bindir[i] = 0;
+    }
+
+    need = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    oldlen = need ? need - 1 : 0;
+    oldpath = (LPWSTR)LocalAlloc(LMEM_FIXED, (oldlen + 1) * sizeof(WCHAR));
+    if (!oldpath) return;
+    if (oldlen) GetEnvironmentVariableW(L"PATH", oldpath, oldlen + 1);
+    else oldpath[0] = 0;
+
+    if (path_has_runtime_prefix_w7(oldpath, dir, bindir)) {
+        LocalFree(oldpath);
+        return;
+    }
+
+    /* Keep rex's own bin ahead of any system OpenSSH even when an inherited
+     * PATH already mentions it later. Child processes inherit this canonical
+     * prefix and skip the rewrite, so the entries are not prepended forever. */
+    missing[0] = 0;
+    for (i = 0; dir[i]; i++) missing[out++] = dir[i];
+    missing[out++] = L';';
+    for (i = 0; bindir[i]; i++) missing[out++] = bindir[i];
+    missing[out++] = L';';
+    missing[out] = 0;
+
+    newpath = (LPWSTR)LocalAlloc(LMEM_FIXED, (out + oldlen + 2) * sizeof(WCHAR));
+    if (newpath) {
+        DWORD p = 0;
+        for (i = 0; i < out; i++) newpath[p++] = missing[i];
+        for (i = 0; i < oldlen; i++) newpath[p++] = oldpath[i];
+        newpath[p] = 0;
+        SetEnvironmentVariableW(L"PATH", newpath);
+        LocalFree(newpath);
+    }
+    LocalFree(oldpath);
+}
+
+static void append_wide_w7(LPWSTR dst, LPCWSTR src) {
+    while (*dst) dst++;
+    while (*src) *dst++ = *src++;
+    *dst = 0;
+}
+
+static void append_ascii_w7(LPWSTR dst, const char *src) {
+    while (*dst) dst++;
+    while (*src) *dst++ = (WCHAR)*src++;
+    *dst = 0;
+}
+
+static int module_dir_w7(HINSTANCE inst, LPWSTR out, DWORD cap) {
+    WCHAR mod[MAX_PATH];
+    DWORD n;
+    DWORD i;
+    if (!out || cap < 2) return 0;
+    n = GetModuleFileNameW(inst, mod, MAX_PATH - 1);
+    if (!n || n >= MAX_PATH - 1 || n + 1 > cap) return 0;
+    for (i = 0; i < n; i++) out[i] = mod[i];
+    out[n] = 0;
+    while (n > 0 && out[n] != L'\\') n--;
+    out[n] = 0;
+    return out[0] != 0;
+}
+
+static const char *install_shim_names_w7[] = {
+    "k32w7.dll", "ntw7.dll", "u32w7.dll", "uiaw7.dll",
+    "k32w7xxx.dll", "w7bcryptprimitiv.dll",
+    0
+};
+
+static WCHAR install_shim_dir_w7[MAX_PATH];
+
+static void copy_install_shims_w7(LPCWSTR installdir) {
+    WCHAR src[MAX_PATH + 80];
+    WCHAR dst[MAX_PATH + 80];
+    DWORD i;
+    if (!install_shim_dir_w7[0] || !installdir || !installdir[0]) return;
+    if (path_entry_equal_w7(installdir, lenw_local_w7(installdir), install_shim_dir_w7)) return;
+    for (i = 0; install_shim_names_w7[i]; i++) {
+        HANDLE hs;
+        HANDLE hd;
+        DWORD ssz;
+        DWORD dsz = 0xffffffff;
+        src[0] = 0;
+        append_wide_w7(src, install_shim_dir_w7);
+        append_ascii_w7(src, "\\");
+        append_ascii_w7(src, install_shim_names_w7[i]);
+        dst[0] = 0;
+        append_wide_w7(dst, installdir);
+        append_ascii_w7(dst, "\\");
+        append_ascii_w7(dst, install_shim_names_w7[i]);
+
+        hs = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (hs == INVALID_HANDLE_VALUE) continue;
+        ssz = GetFileSize(hs, NULL);
+        CloseHandle(hs);
+        hd = CreateFileW(dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (hd != INVALID_HANDLE_VALUE) {
+            dsz = GetFileSize(hd, NULL);
+            CloseHandle(hd);
+        }
+        if (dsz != ssz) CopyFileW(src, dst, FALSE);
+    }
+}
+
+static DWORD WINAPI install_repair_thread_w7(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        HKEY hk;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Superlogical.Rex",
+                0, KEY_READ, &hk) == ERROR_SUCCESS) {
+            WCHAR buf[MAX_PATH];
+            DWORD blen = sizeof(buf);
+            DWORD type = 0;
+            if (RegQueryValueExW(hk, L"InstallLocation", NULL, &type,
+                    (LPBYTE)buf, &blen) == ERROR_SUCCESS && type == REG_SZ) {
+                DWORD chars = blen / sizeof(WCHAR);
+                DWORD n;
+                if (chars >= MAX_PATH) chars = MAX_PATH - 1;
+                buf[chars] = 0;
+                n = lenw_local_w7(buf);
+                while (n && buf[n - 1] == L'\\') buf[--n] = 0;
+                if (n) copy_install_shims_w7(buf);
+            }
+            RegCloseKey(hk);
+        }
+        Sleep(1500);
+    }
+    return 0;
+}
+
+static int process_is_rex_exe_w7(void) {
+    WCHAR path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH - 1);
+    static const WCHAR tail[] = L"rex.exe";
+    DWORD tl = 7;
+    DWORD i;
+    if (!n || n >= MAX_PATH - 1 || n < tl) return 0;
+    for (i = 0; i < tl; i++) {
+        if (lower_path_w7(path[n - tl + i]) != tail[i]) return 0;
+    }
+    return n == tl || path[n - tl - 1] == L'\\';
+}
+
+/* Recreate the old installer repair without a separate proxy process: while
+ * the real rex.exe is running, copy the shim DLLs beside any custom install
+ * location that Rex's own setup writes to the uninstall registry key. */
+static void start_install_repair_w7(HINSTANCE inst) {
+    if (!process_is_rex_exe_w7()) return;
+    if (!module_dir_w7(inst, install_shim_dir_w7, MAX_PATH)) return;
+    CreateThread(NULL, 0, install_repair_thread_w7, NULL, 0, NULL);
+}
+
 BOOL WINAPI DllMainCRTStartup(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_k32inst=inst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         HANDLE hf;DWORD nw;char msg[]="k32w7 dllmain";char pa[MAX_PATH];
         InitializeCriticalSection(&g_wait_lock);
         InitializeCriticalSection(&g_ptrack_lock);
+        prepend_runtime_dirs_w7(inst);
+        start_install_repair_w7(inst);
         install_hooks();
         if(GetTempPathA(MAX_PATH-20,pa)){lstrcatA(pa,"rexk32w7.log");hf=CreateFileA(pa,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);if(hf!=INVALID_HANDLE_VALUE){SetFilePointer(hf,0,NULL,FILE_END);WriteFile(hf,msg,sizeof(msg)-1,&nw,NULL);CloseHandle(hf);}}
     } else if (reason == DLL_PROCESS_DETACH) {
@@ -910,6 +1152,13 @@ static void install_hooks(void) {
           g_real_ntdiocf=(NTDIOCF_T)GetProcAddress(nt,"NtDeviceIoControlFile");
           if(g_real_ntdiocf)patch_export_entry(mod_expdir(nt),nt,"NtDeviceIoControlFile",(void*)hook_NtDeviceIoControlFile); } } }
     }
+    {
+        HMODULE adv = LoadLibraryW(L"advapi32.dll");
+        if (adv) {
+            g_real_cpauw = (CPAUW_T)GetProcAddress(adv,"CreateProcessAsUserW");
+            if (g_real_cpauw) patch_export_entry(mod_expdir(adv),adv,"CreateProcessAsUserW",(void*)CreateProcessAsUserW);
+        }
+    }
 }
 
 /* Downlevel ConPTY emulation backed by winpty: the agent hosts a real hidden
@@ -1354,10 +1603,55 @@ static int hidden_console_target_w7(LPCWSTR app, LPCWSTR cmd) {
     return 0;
 }
 
+BOOL WINAPI CreateProcessAsUserW(HANDLE hToken, LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation) {
+    CPAUW_T realfn = g_real_cpauw;
+    DWORD stdout_handle = 0;
+    if (lpStartupInfo) stdout_handle = (DWORD)(ULONG_PTR)lpStartupInfo->hStdOutput;
+    k32log2("cpauw-any",dwCreationFlags,stdout_handle);
+    if ((dwCreationFlags & 0x00080000) != 0) {
+        /* Rex uses CreateProcessAsUserW together with
+         * PROC_THREAD_ATTRIBUTE_HANDLE_LIST to pass its readiness pipe. The
+         * Windows 7 advapi32 wrapper drops that extended startup data. Call
+         * kernel32's CreateProcessInternalW directly: it accepts the user token
+         * needed for Rex's reduced-rights child while preserving the attribute
+         * list that advapi32 loses. */
+        typedef BOOL (WINAPI *CPIW_T)(HANDLE,LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION,PHANDLE);
+        static CPIW_T internalfn;
+        HMODULE k32;
+        BOOL ok;
+        DWORD le;
+        if (!internalfn) {
+            k32 = GetModuleHandleW(L"kernel32.dll");
+            if (k32) internalfn = (CPIW_T)GetProcAddress(k32,"CreateProcessInternalW");
+        }
+        k32log2("cpauw-internal",dwCreationFlags,(DWORD)(ULONG_PTR)hToken);
+        if (!internalfn) {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+            return FALSE;
+        }
+        ok = internalfn(hToken,lpApplicationName,lpCommandLine,lpProcessAttributes,
+                        lpThreadAttributes,bInheritHandles,dwCreationFlags,
+                        lpEnvironment,lpCurrentDirectory,lpStartupInfo,
+                        lpProcessInformation,NULL);
+        le = GetLastError();
+        k32log2(ok?"cpauw-internal-ok":"cpauw-internal-fail",le,(DWORD)bInheritHandles);
+        SetLastError(le);
+        return ok;
+    }
+    if (!realfn) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
+    return realfn(hToken,lpApplicationName,lpCommandLine,lpProcessAttributes,
+                  lpThreadAttributes,bInheritHandles,dwCreationFlags,lpEnvironment,
+                  lpCurrentDirectory,lpStartupInfo,lpProcessInformation);
+}
+
 BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation) {
     CPW realfn=g_real_cpw;
     HMODULE k32;
     STARTUPINFOEXW7 ex;
+    STARTUPINFOEXW7 hex;
     STARTUPINFOW hsi;
     LPWSTR envrewrite = NULL;
     if(!realfn){k32=GetModuleHandleW(L"kernel32.dll");realfn=k32?(CPW)GetProcAddress(k32,"CreateProcessW"):NULL;}
@@ -1461,17 +1755,27 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
     }
     if (hidden_console_target_w7(lpApplicationName,lpCommandLine)) {
         DWORD zi;
-        if (use) {
-            copy_bytes7(&hsi,use,sizeof(hsi));
+        if ((flags & 0x00080000) && use) {
+            /* Preserve PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Rex passes its
+             * readiness pipe to rex-server this way; discarding the attribute
+             * list makes the child start but never report readiness. */
+            copy_bytes7(&hex,use,sizeof(hex));
+            hex.StartupInfo.cb = sizeof(hex);
+            hex.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+            hex.StartupInfo.wShowWindow = SW_HIDE;
+            use = &hex.StartupInfo;
         } else {
-            for (zi = 0; zi < sizeof(hsi); zi++) ((unsigned char *)&hsi)[zi] = 0;
+            if (use) {
+                copy_bytes7(&hsi,use,sizeof(hsi));
+            } else {
+                for (zi = 0; zi < sizeof(hsi); zi++) ((unsigned char *)&hsi)[zi] = 0;
+            }
+            hsi.cb = sizeof(hsi);
+            hsi.dwFlags |= STARTF_USESHOWWINDOW;
+            hsi.wShowWindow = SW_HIDE;
+            use = &hsi;
         }
-        hsi.cb = sizeof(hsi);
-        hsi.dwFlags |= STARTF_USESHOWWINDOW;
-        hsi.wShowWindow = SW_HIDE;
-        flags &= ~(DWORD)0x00080000; /* hsi is plain STARTUPINFOW, not STARTUPINFOEXW */
-        use = &hsi;
-        k32log2("createproc-hideconsole",flags,0);
+        k32log2("createproc-hideconsole",flags,(DWORD)(ULONG_PTR)(use?((STARTUPINFOW*)use)->hStdOutput:0));
     }
     {
         WCHAR rewritten[2048];

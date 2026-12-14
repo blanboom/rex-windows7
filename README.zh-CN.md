@@ -40,7 +40,7 @@ Rex 面向 Windows 10+，在 Windows 7 上缺失三类能力，本项目逐项�
 1. **API 缺口**：rex 依赖的大量 `kernel32/ntdll/user32/uiautomationcore/advapi32/bcryptprimitives` 新 API 在 Win7 不存在。
    做法是 PE import 重定向：把 rex.exe（及内嵌 zip 里的 rex-server.exe / OpenConsole.exe）的导入表改写到一组 shim DLL（`k32w7.dll`、`ntw7.dll`、`u32w7.dll`、`uiaw7.dll`、`k32w7xxx.dll`、`w7bcryptprimitiv.dll` 等），shim 里缺失的函数用 Win7 等价物实现，存在的直接转发。此思路与 vxkex 类似。
 2. **ConPTY 缺口**：rex 的终端架构依赖 Windows 10 的伪控制台（ConPTY）。`k32w7.dll` 实现了一套假 ConPTY（`CreatePseudoConsole` 等），底层驱动开源项目 **winpty** 的 agent，并做 CP936(GBK)→UTF-8 编码转换。
-3. **单文件直启 + 薄代理**：`launcher/rex_onefile.c` 是自解压启动器。根目录 `rex.exe` 是一个 92KB 自包含薄代理（`launcher/rexproxy.c`），负责注入进程内 PATH 后链式启动真身 `rex-core.exe`；`bin/` 为 server 运行时与 OpenSSH。不写注册表、不污染系统 PATH。双击、快捷方式、`rex setup` 安装三种路径均可用——`rex setup` 安装时只复制 rex.exe/rex.com 两个文件（原版行为），薄代理后台监视注册表安装位置，会自动把 6 个 shim dll 补到自定义安装目录，因此**自定义路径安装也能用**。
+3. **单文件封装 + 原版形态安装**：`launcher/rex_onefile.c` 只负责解包运行时并启动安装后的入口。安装目录根部的 `rex.exe` 就是补丁后的 Rex 本体，不再是代理；没有 `rex-core.exe`，也没有第二层 launcher 进程。`bin/` 为 server 运行时与 OpenSSH。`k32w7.dll` 在进程加载时把自身目录及相邻 `bin` 目录注入该进程私有 PATH，因此资源管理器、快捷方式和第三方软件直接启动 `rex.exe` 时也能解析 `ssh.exe`，且不写注册表、不污染系统 PATH。Rex 运行时还会监听其安装器写入的自定义安装位置，把私有 shim 同步到该目录，在无额外代理进程的情况下保留原来的安装修复能力。
 
 密码与 host key 完全使用 rex 原生链路（ssh → `SSH_ASKPASS=rex-server.exe` → rex GUI 原生对话框），内存级密码缓存也是 rex 原生 `rememberedAnswer` 机制——本项目不做任何替代实现，体验与原版一致。QEMU Windows 7 中端到端实测：原生密码框输入一次密码后，多个独立终端连接全部自动静默认证、零重复弹窗（sshd Accepted 日志实证）。
 
