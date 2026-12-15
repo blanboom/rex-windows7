@@ -61,6 +61,14 @@ for src, arc in files:
         continue
     seen.add(arc)
     data = open(src, 'rb').read()
+    if arc.lower() == 'rex.exe':
+        # PowerShell 2.0 compatibility for the embedded shell integration
+        # script: ::new/.Contains are PS5+/PS3+ syntax, and the OSC 9;9 cwd
+        # report can never survive the winpty bridge so it renders as garbage.
+        import sys as _sys
+        _sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'patcher'))
+        from patch_shell_integration import patch_bytes
+        data, _ = patch_bytes(data)
     if arc.lower() == 'bin\\api-ms-win-core-synch-l1-2-0.dll':
         # The stock Win8+ API-set forwarder sends WaitOnAddress/WakeByAddress*
         # to kernel32, where these exports do not exist on Win7. k32w7.dll is
