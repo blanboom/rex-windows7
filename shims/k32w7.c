@@ -1124,21 +1124,49 @@ fallback:
  * background self-update from installing a Win10-only upstream build. */
 typedef BOOL (WINAPI *MFE_T)(LPCWSTR,LPCWSTR,DWORD);
 static MFE_T g_real_mfe;
+static WCHAR g_exedir[520];
+static DWORD g_exedirlen;
+
 static BOOL WINAPI hook_MoveFileExW(LPCWSTR src, LPCWSTR dst, DWORD flags) {
-    if (src && dst && g_real_mfe) {
-        const WCHAR *base = src, *p, *d;
-        for (p = src; *p; p++) {
-            if (*p == L'\\' || *p == L'/') base = p + 1;
+    /* Only block the self-overwrite of the main executables in the install
+     * root (same directory as the running exe): those renames always target
+     * a running, locked image whose rewrite then fails on Win7, deleting
+     * rex.exe entirely. Subdirectory payloads (bin\\rex.exe etc.) swap fine
+     * and must pass through so rex can materialize them. */
+    if (src && dst && g_real_mfe && g_exedirlen) {
+        DWORD i;
+        int inroot = 1;
+        for (i = 0; i < g_exedirlen; i++) {
+            WCHAR a = src[i], b = g_exedir[i];
+            if (!a) { inroot = 0; break; }
+            if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + 32);
+            if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + 32);
+            if (a != b) { inroot = 0; break; }
         }
-        if ((wcsicmp0(base, L"rex.exe") == 0) || (wcsicmp0(base, L"rexapp.exe") == 0)) {
-            for (d = dst; d[0] && d[4]; d++) {
-                if (d[0] == L'.' &&
-                    (d[1] == L'o' || d[1] == L'O') &&
-                    (d[2] == L'l' || d[2] == L'L') &&
-                    (d[3] == L'd' || d[3] == L'D') &&
-                    d[4] == L'-') {
-                    SetLastError(ERROR_ACCESS_DENIED);
-                    return FALSE;
+        if (inroot) {
+            const WCHAR *rest = src + g_exedirlen;
+            /* must be directly in the root: no further path separator */
+            if (*rest && rest[0] != L'\\' && rest[0] != L'/') inroot = 0;
+            else {
+                const WCHAR *base = (*rest) ? rest + 1 : rest;
+                const WCHAR *p;
+                int nsep = 1;
+                for (p = base; *p; p++) {
+                    if (*p == L'\\' || *p == L'/') { nsep = 0; break; }
+                }
+                if (!nsep || !*base) inroot = 0;
+                else if ((wcsicmp0(base, L"rex.exe") == 0) || (wcsicmp0(base, L"rexapp.exe") == 0)) {
+                    const WCHAR *d;
+                    for (d = dst; d[0] && d[4]; d++) {
+                        if (d[0] == L'.' &&
+                            (d[1] == L'o' || d[1] == L'O') &&
+                            (d[2] == L'l' || d[2] == L'L') &&
+                            (d[3] == L'd' || d[3] == L'D') &&
+                            d[4] == L'-') {
+                            SetLastError(ERROR_ACCESS_DENIED);
+                            return FALSE;
+                        }
+                    }
                 }
             }
         }
@@ -1195,6 +1223,19 @@ static void install_hooks(void) {
     g_real_gpa=(GPA_T)GetProcAddress(k32,"GetProcAddress");
     g_real_lle=(LLE_T)GetProcAddress(k32,"LoadLibraryExW");
     g_real_mfe=(MFE_T)GetProcAddress(k32,"MoveFileExW");
+    {
+        WCHAR exebuf[520]; DWORD n = GetModuleFileNameW(NULL, exebuf, 500);
+        if (n && n < 500) {
+            DWORD k = n;
+            while (k && exebuf[k-1] != L'\\' && exebuf[k-1] != L'/') k--;
+            if (k && k < 510) {
+                DWORD j;
+                for (j = 0; j < k - 1; j++) g_exedir[j] = exebuf[j];
+                g_exedir[k-1] = 0;
+                g_exedirlen = k - 1;
+            }
+        }
+    }
     g_real_cfw=(CFW_T)GetProcAddress(k32,"CreateFileW");
     g_real_cnp=(CNP_T)GetProcAddress(k32,"CreateNamedPipeW");
     g_real_rf=(RW_T)GetProcAddress(k32,"ReadFile");

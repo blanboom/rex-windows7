@@ -48,6 +48,14 @@ if os.path.isdir(od):
 else:
     print('no openssh dir!')
 
+# the CLI (bin\rex.exe) — normally self-materialized by rex.exe at startup, but
+# on Win7 that self-deployment is exactly what the k32w7 MoveFileExW hook must
+# block (it eats the running root executables), so ship the CLI in the payload.
+for cli in ['bin/rex.exe']:
+    p = base + '/' + cli
+    if os.path.exists(p) and not any(a == cli.replace('/', '\\') for _, a in files):
+        add(p, cli)
+
 # winpty lives in bin too (already in server dir listing if present)
 for f in ['winpty.dll','winpty-agent.exe']:
     p = base + '/' + f
