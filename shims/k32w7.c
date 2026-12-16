@@ -466,6 +466,17 @@ ULONG WINAPI EventSetInformation(ULONGLONG RegHandle, ULONG InformationClass, PV
     return ERROR_SUCCESS;
 }
 
+static int wcsicmp0(const WCHAR *a, const WCHAR *b) {
+    while (*a && *b) {
+        WCHAR ca = *a, cb = *b;
+        if (ca >= L'A' && ca <= L'Z') ca += 32;
+        if (cb >= L'A' && cb <= L'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+        a++; b++;
+    }
+    return (int)*a - (int)*b;
+}
+
 HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
     typedef HMODULE (WINAPI *LLE)(LPCWSTR, HANDLE, DWORD);
     const DWORD search_flags = 0x00000100 | 0x00000200 | 0x00000400 | 0x00000800 | 0x00001000;
@@ -473,6 +484,24 @@ HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags
     if (!g_real_lle) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return NULL;
+    }
+    /* rex's renderer hardens its system-DLL loads with
+     * LOAD_LIBRARY_SEARCH_SYSTEM32, which also defeats the application-dir
+     * override we use to inject DXVK's d3d11.dll/dxgi.dll (vmvga and most
+     * Win7-era drivers can't create the D3D11 device rex requires). For those
+     * two DLLs, drop the search flags first so a local copy is picked up when
+     * present; the system copy remains the fallback. */
+    if (lpLibFileName && (dwFlags & 0x00000800)) {
+        const WCHAR *base = lpLibFileName;
+        const WCHAR *p;
+        for (p = lpLibFileName; *p; p++) {
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+        }
+        if ((base[0] == L'd' || base[0] == L'D') &&
+            ((wcsicmp0(base, L"d3d11.dll") == 0) || (wcsicmp0(base, L"dxgi.dll") == 0))) {
+            r = g_real_lle(lpLibFileName, hFile, dwFlags & ~search_flags);
+            if (r) return r;
+        }
     }
     r = g_real_lle(lpLibFileName, hFile, dwFlags);
     if (!r && (dwFlags & search_flags)) {
@@ -1087,6 +1116,103 @@ fallback:
     return FALSE;
 }
 
+
+/* rex's startup self-materialization renames the running executables aside
+ * (rex.exe.old-<timestamp>) and then fails to rewrite them on Win7, leaving
+ * no rex.exe on disk. The payload it tries to write is byte-identical to the
+ * running image, so blocking the rename is a faithful no-op. It also stops
+ * background self-update from installing a Win10-only upstream build. */
+typedef BOOL (WINAPI *MFE_T)(LPCWSTR,LPCWSTR,DWORD);
+static MFE_T g_real_mfe;
+static WCHAR g_exedir[520];
+static DWORD g_exedirlen;
+
+static BOOL WINAPI hook_MoveFileExW(LPCWSTR src, LPCWSTR dst, DWORD flags) {
+    /* Only block the self-overwrite of the main executables in the install
+     * root (same directory as the running exe): those renames always target
+     * a running, locked image whose rewrite then fails on Win7, deleting
+     * rex.exe entirely. Subdirectory payloads (bin\\rex.exe etc.) swap fine
+     * and must pass through so rex can materialize them. */
+    if (src && dst && g_real_mfe && g_exedirlen) {
+        DWORD i;
+        int inroot = 1;
+        for (i = 0; i < g_exedirlen; i++) {
+            WCHAR a = src[i], b = g_exedir[i];
+            if (!a) { inroot = 0; break; }
+            if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + 32);
+            if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + 32);
+            if (a != b) { inroot = 0; break; }
+        }
+        if (inroot) {
+            const WCHAR *rest = src + g_exedirlen;
+            /* must be directly in the root: no further path separator */
+            if (*rest && rest[0] != L'\\' && rest[0] != L'/') inroot = 0;
+            else {
+                const WCHAR *base = (*rest) ? rest + 1 : rest;
+                const WCHAR *p;
+                int nsep = 1;
+                for (p = base; *p; p++) {
+                    if (*p == L'\\' || *p == L'/') { nsep = 0; break; }
+                }
+                if (!nsep || !*base) inroot = 0;
+                else if ((wcsicmp0(base, L"rex.exe") == 0) || (wcsicmp0(base, L"rexapp.exe") == 0)) {
+                    const WCHAR *d;
+                    for (d = dst; d[0] && d[4]; d++) {
+                        if (d[0] == L'.' &&
+                            (d[1] == L'o' || d[1] == L'O') &&
+                            (d[2] == L'l' || d[2] == L'L') &&
+                            (d[3] == L'd' || d[3] == L'D') &&
+                            d[4] == L'-') {
+                            SetLastError(ERROR_ACCESS_DENIED);
+                            return FALSE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return g_real_mfe(src, dst, flags);
+}
+
+/* The export-table patch only reaches late resolution paths (GetProcAddress,
+ * manual walkers). The main exe and its static-import DLLs already bound
+ * their IAT entries before this shim's init ran, so rewrite every IAT slot
+ * that points at the real kernel32 function across all loaded modules. */
+typedef BOOL (WINAPI *EPM_T)(HANDLE,HMODULE*,DWORD,DWORD*);
+static void iat_hook_k32(const char *apiname, void *realfn, void *hookfn) {
+    HMODULE mods[256]; DWORD need = 0, mi;
+    HMODULE psapi; EPM_T epm;
+    psapi = LoadLibraryW(L"psapi.dll");
+    if (!psapi) return;
+    epm = (EPM_T)GetProcAddress(psapi, "EnumProcessModules");
+    if (!epm) return;
+    if (!epm((HANDLE)-1, mods, sizeof(mods), &need)) return;
+    for (mi = 0; mi < need / sizeof(HMODULE) && mi < 256; mi++) {
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)mods[mi];
+        PIMAGE_NT_HEADERS nt; PIMAGE_IMPORT_DESCRIPTOR id;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
+        nt = (PIMAGE_NT_HEADERS)((char *)mods[mi] + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) continue;
+        {
+            DWORD irva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            if (!irva) continue;
+            id = (PIMAGE_IMPORT_DESCRIPTOR)((char *)mods[mi] + irva);
+        }
+        for (; id->Name; id++) {
+            PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((char *)mods[mi] + id->FirstThunk);
+            for (; iat->u1.Function; iat++) {
+                if (iat->u1.Function == (ULONG_PTR)realfn) {
+                    DWORD oldp;
+                    if (VirtualProtect(&iat->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldp)) {
+                        iat->u1.Function = (ULONG_PTR)hookfn;
+                        VirtualProtect(&iat->u1.Function, sizeof(ULONG_PTR), oldp, &oldp);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void install_hooks(void) {
     HMODULE k32=GetModuleHandleW(L"kernel32.dll");
     PIMAGE_DOS_HEADER dos=(PIMAGE_DOS_HEADER)k32;
@@ -1096,6 +1222,20 @@ static void install_hooks(void) {
     g_real_upta=(UPTA_T)GetProcAddress(k32,"UpdateProcThreadAttribute");
     g_real_gpa=(GPA_T)GetProcAddress(k32,"GetProcAddress");
     g_real_lle=(LLE_T)GetProcAddress(k32,"LoadLibraryExW");
+    g_real_mfe=(MFE_T)GetProcAddress(k32,"MoveFileExW");
+    {
+        WCHAR exebuf[520]; DWORD n = GetModuleFileNameW(NULL, exebuf, 500);
+        if (n && n < 500) {
+            DWORD k = n;
+            while (k && exebuf[k-1] != L'\\' && exebuf[k-1] != L'/') k--;
+            if (k && k < 510) {
+                DWORD j;
+                for (j = 0; j < k - 1; j++) g_exedir[j] = exebuf[j];
+                g_exedir[k-1] = 0;
+                g_exedirlen = k - 1;
+            }
+        }
+    }
     g_real_cfw=(CFW_T)GetProcAddress(k32,"CreateFileW");
     g_real_cnp=(CNP_T)GetProcAddress(k32,"CreateNamedPipeW");
     g_real_rf=(RW_T)GetProcAddress(k32,"ReadFile");
@@ -1115,6 +1255,8 @@ static void install_hooks(void) {
     patch_export_entry(ed,k32,"UpdateProcThreadAttribute",(void*)UpdateProcThreadAttribute);
     patch_export_entry(ed,k32,"GetProcAddress",(void*)hook_GetProcAddress);
     patch_export_entry(ed,k32,"LoadLibraryExW",(void*)LoadLibraryExW);
+    patch_export_entry(ed,k32,"MoveFileExW",(void*)hook_MoveFileExW);
+    if (g_real_mfe) iat_hook_k32("MoveFileExW",(void*)g_real_mfe,(void*)hook_MoveFileExW);
     g_real_cp=(CP_T)GetProcAddress(k32,"CreatePipe");
     patch_export_entry(ed,k32,"CreatePipe",(void*)hook_CreatePipe);
     if(trace_on()){
