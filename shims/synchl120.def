@@ -1,0 +1,7 @@
+LIBRARY api-ms-win-core-synch-l1-2-0.dll
+EXPORTS
+  Sleep=kernel32.Sleep
+  SleepEx=kernel32.SleepEx
+  WaitOnAddress=WaitOnAddressImpl
+  WakeByAddressSingle=WakeByAddressSingleImpl
+  WakeByAddressAll=WakeByAddressAllImpl
