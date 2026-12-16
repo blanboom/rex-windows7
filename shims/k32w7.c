@@ -1116,6 +1116,75 @@ fallback:
     return FALSE;
 }
 
+
+/* rex's startup self-materialization renames the running executables aside
+ * (rex.exe.old-<timestamp>) and then fails to rewrite them on Win7, leaving
+ * no rex.exe on disk. The payload it tries to write is byte-identical to the
+ * running image, so blocking the rename is a faithful no-op. It also stops
+ * background self-update from installing a Win10-only upstream build. */
+typedef BOOL (WINAPI *MFE_T)(LPCWSTR,LPCWSTR,DWORD);
+static MFE_T g_real_mfe;
+static BOOL WINAPI hook_MoveFileExW(LPCWSTR src, LPCWSTR dst, DWORD flags) {
+    if (src && dst && g_real_mfe) {
+        const WCHAR *base = src, *p, *d;
+        for (p = src; *p; p++) {
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+        }
+        if ((wcsicmp0(base, L"rex.exe") == 0) || (wcsicmp0(base, L"rexapp.exe") == 0)) {
+            for (d = dst; d[0] && d[4]; d++) {
+                if (d[0] == L'.' &&
+                    (d[1] == L'o' || d[1] == L'O') &&
+                    (d[2] == L'l' || d[2] == L'L') &&
+                    (d[3] == L'd' || d[3] == L'D') &&
+                    d[4] == L'-') {
+                    SetLastError(ERROR_ACCESS_DENIED);
+                    return FALSE;
+                }
+            }
+        }
+    }
+    return g_real_mfe(src, dst, flags);
+}
+
+/* The export-table patch only reaches late resolution paths (GetProcAddress,
+ * manual walkers). The main exe and its static-import DLLs already bound
+ * their IAT entries before this shim's init ran, so rewrite every IAT slot
+ * that points at the real kernel32 function across all loaded modules. */
+typedef BOOL (WINAPI *EPM_T)(HANDLE,HMODULE*,DWORD,DWORD*);
+static void iat_hook_k32(const char *apiname, void *realfn, void *hookfn) {
+    HMODULE mods[256]; DWORD need = 0, mi;
+    HMODULE psapi; EPM_T epm;
+    psapi = LoadLibraryW(L"psapi.dll");
+    if (!psapi) return;
+    epm = (EPM_T)GetProcAddress(psapi, "EnumProcessModules");
+    if (!epm) return;
+    if (!epm((HANDLE)-1, mods, sizeof(mods), &need)) return;
+    for (mi = 0; mi < need / sizeof(HMODULE) && mi < 256; mi++) {
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)mods[mi];
+        PIMAGE_NT_HEADERS nt; PIMAGE_IMPORT_DESCRIPTOR id;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
+        nt = (PIMAGE_NT_HEADERS)((char *)mods[mi] + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) continue;
+        {
+            DWORD irva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            if (!irva) continue;
+            id = (PIMAGE_IMPORT_DESCRIPTOR)((char *)mods[mi] + irva);
+        }
+        for (; id->Name; id++) {
+            PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((char *)mods[mi] + id->FirstThunk);
+            for (; iat->u1.Function; iat++) {
+                if (iat->u1.Function == (ULONG_PTR)realfn) {
+                    DWORD oldp;
+                    if (VirtualProtect(&iat->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldp)) {
+                        iat->u1.Function = (ULONG_PTR)hookfn;
+                        VirtualProtect(&iat->u1.Function, sizeof(ULONG_PTR), oldp, &oldp);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void install_hooks(void) {
     HMODULE k32=GetModuleHandleW(L"kernel32.dll");
     PIMAGE_DOS_HEADER dos=(PIMAGE_DOS_HEADER)k32;
@@ -1125,6 +1194,7 @@ static void install_hooks(void) {
     g_real_upta=(UPTA_T)GetProcAddress(k32,"UpdateProcThreadAttribute");
     g_real_gpa=(GPA_T)GetProcAddress(k32,"GetProcAddress");
     g_real_lle=(LLE_T)GetProcAddress(k32,"LoadLibraryExW");
+    g_real_mfe=(MFE_T)GetProcAddress(k32,"MoveFileExW");
     g_real_cfw=(CFW_T)GetProcAddress(k32,"CreateFileW");
     g_real_cnp=(CNP_T)GetProcAddress(k32,"CreateNamedPipeW");
     g_real_rf=(RW_T)GetProcAddress(k32,"ReadFile");
@@ -1144,6 +1214,8 @@ static void install_hooks(void) {
     patch_export_entry(ed,k32,"UpdateProcThreadAttribute",(void*)UpdateProcThreadAttribute);
     patch_export_entry(ed,k32,"GetProcAddress",(void*)hook_GetProcAddress);
     patch_export_entry(ed,k32,"LoadLibraryExW",(void*)LoadLibraryExW);
+    patch_export_entry(ed,k32,"MoveFileExW",(void*)hook_MoveFileExW);
+    if (g_real_mfe) iat_hook_k32("MoveFileExW",(void*)g_real_mfe,(void*)hook_MoveFileExW);
     g_real_cp=(CP_T)GetProcAddress(k32,"CreatePipe");
     patch_export_entry(ed,k32,"CreatePipe",(void*)hook_CreatePipe);
     if(trace_on()){
