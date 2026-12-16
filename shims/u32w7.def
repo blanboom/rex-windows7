@@ -140,3 +140,7 @@ EXPORTS
   AdjustWindowRectExForDpi
   GetDpiForWindow
   CallWindowProcW=user32.CallWindowProcW
+  WindowFromPoint=user32.WindowFromPoint
+  MonitorFromPoint=user32.MonitorFromPoint
+  GetSystemMetricsForDpi
+  SetWindowDisplayAffinity

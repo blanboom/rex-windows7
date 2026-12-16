@@ -332,7 +332,11 @@ static int rexmain(void) {
         for (zi = 0; zi < sizeof(pi); zi++) z[zi] = 0;
     }
     si.cb = sizeof(si);
-    if (!CreateProcessW(target, newcmd, NULL, NULL, FALSE, 0, NULL, rootslash, &si, &pi)) {
+    si.dwFlags |= STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle((unsigned long)-10);
+    si.hStdOutput = GetStdHandle((unsigned long)-11);
+    si.hStdError = GetStdHandle((unsigned long)-12);
+    if (!CreateProcessW(target, newcmd, NULL, NULL, TRUE, 0, NULL, rootslash, &si, &pi)) {
         DWORD err = GetLastError();
         logline("launch-fail", err);
         LocalFree(newcmd);

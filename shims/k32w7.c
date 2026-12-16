@@ -466,6 +466,17 @@ ULONG WINAPI EventSetInformation(ULONGLONG RegHandle, ULONG InformationClass, PV
     return ERROR_SUCCESS;
 }
 
+static int wcsicmp0(const WCHAR *a, const WCHAR *b) {
+    while (*a && *b) {
+        WCHAR ca = *a, cb = *b;
+        if (ca >= L'A' && ca <= L'Z') ca += 32;
+        if (cb >= L'A' && cb <= L'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+        a++; b++;
+    }
+    return (int)*a - (int)*b;
+}
+
 HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
     typedef HMODULE (WINAPI *LLE)(LPCWSTR, HANDLE, DWORD);
     const DWORD search_flags = 0x00000100 | 0x00000200 | 0x00000400 | 0x00000800 | 0x00001000;
@@ -473,6 +484,24 @@ HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags
     if (!g_real_lle) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return NULL;
+    }
+    /* rex's renderer hardens its system-DLL loads with
+     * LOAD_LIBRARY_SEARCH_SYSTEM32, which also defeats the application-dir
+     * override we use to inject DXVK's d3d11.dll/dxgi.dll (vmvga and most
+     * Win7-era drivers can't create the D3D11 device rex requires). For those
+     * two DLLs, drop the search flags first so a local copy is picked up when
+     * present; the system copy remains the fallback. */
+    if (lpLibFileName && (dwFlags & 0x00000800)) {
+        const WCHAR *base = lpLibFileName;
+        const WCHAR *p;
+        for (p = lpLibFileName; *p; p++) {
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+        }
+        if ((base[0] == L'd' || base[0] == L'D') &&
+            ((wcsicmp0(base, L"d3d11.dll") == 0) || (wcsicmp0(base, L"dxgi.dll") == 0))) {
+            r = g_real_lle(lpLibFileName, hFile, dwFlags & ~search_flags);
+            if (r) return r;
+        }
     }
     r = g_real_lle(lpLibFileName, hFile, dwFlags);
     if (!r && (dwFlags & search_flags)) {

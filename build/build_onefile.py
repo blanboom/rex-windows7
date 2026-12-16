@@ -8,7 +8,7 @@ def add(src, arcname):
 
 # --- root layout: the real patched binary is rex.exe itself, plus shims ---
 add(base + '/rex.exe', 'rex.exe')
-for f in ['k32w7.dll','ntw7.dll','u32w7.dll','uiaw7.dll','k32w7xxx.dll','w7bcryptprimitiv.dll','api-ms-win-core-synch-l1-2-0.dll']:
+for f in ['k32w7.dll','ntw7.dll','u32w7.dll','uiaw7.dll','k32w7xxx.dll','w7bcryptprimitiv.dll','api-ms-win-core-synch-l1-2-0.dll','api-ms-win-core-winrt-l1-1-0.dll','api-ms-win-core-winrt-string-l1-1-0.dll']:
     p = base + '/server/' + f
     if not os.path.exists(p):
         p = base + '/' + f

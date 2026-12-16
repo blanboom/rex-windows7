@@ -267,3 +267,15 @@ HANDLE WINAPI RemovePropW(HWND hwnd, PCWSTR lpString) {
     prop_values[slot] = NULL;
     return value;
 }
+
+/* Windows 8+ additions needed by rex preview 806. Win7 has no per-monitor DPI
+ * and no display affinity; degrade gracefully. */
+int WINAPI GetSystemMetricsForDpi(int nIndex, UINT dpi) {
+    (void)dpi;
+    return GetSystemMetrics(nIndex);
+}
+
+BOOL WINAPI SetWindowDisplayAffinity(HWND hwnd, DWORD affinity) {
+    (void)hwnd; (void)affinity;
+    return TRUE;
+}
